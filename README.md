@@ -45,7 +45,7 @@ SQLite, PostgreSQL, MySQL, MSSQL and Oracle (default 10 / 0 / 30 s). DynamoDB:
 
 ```toml
 [dependencies]
-dbmr = "0.0.1"            # features: sqlite (default), postgres, mysql, ...
+dbmr = "0.0.3"            # features: sqlite (default), postgres, mysql, ...
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
