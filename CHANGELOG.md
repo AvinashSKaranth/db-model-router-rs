@@ -70,7 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `print_schema` dropped `hidden` and `version`.
 - `Cargo.lock` held dependencies that need Rust 1.88 / 1.89 although the workspace declares
   1.85. Resolver 3 keeps the lockfile on 1.85-compatible versions; the MSRV job builds every
-  feature with `--locked`.
+  feature except `mongodb` with `--locked`. The `mongodb` feature needs Rust 1.88: the
+  driver releases that build on 1.85 pull in `hickory-proto` 0.25 and `time` < 0.3.47, which
+  carry open RustSec advisories.
 
 ## [0.0.1] - 2026-11-20
 

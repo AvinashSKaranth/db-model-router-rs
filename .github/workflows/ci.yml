@@ -46,7 +46,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
       # --locked: the committed lockfile itself must build on the declared minimum.
-      - run: cargo check --workspace --all-targets --all-features --locked
+      # Every feature but `mongodb`: its advisory-free driver releases need Rust 1.88.
+      - run: cargo check --workspace --all-targets --locked --features dbmr/postgres,dbmr/mysql,dbmr/mssql,dbmr/oracle,dbmr/redis,dbmr/dynamodb,dbmr/kafka,dbmr/testing
 
   security:
     name: Security (lints, deny, audit, secrets) — OQ-C evidence

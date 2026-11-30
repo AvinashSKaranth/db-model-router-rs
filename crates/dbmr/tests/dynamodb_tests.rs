@@ -27,6 +27,11 @@ async fn test_dynamodb_crud() {
     if let Err(e) = adapter.ensure_table(table, "id").await {
         panic!("DynamoDB local container not ready or reachable: {e}");
     }
+    // Rows left by an earlier run (the test removes only one of its two).
+    adapter
+        .remove_rows(table, &FilterExpr::empty(), None)
+        .await
+        .unwrap();
 
     // 1. Insert rows
     let mut row1 = RowMap::new();
