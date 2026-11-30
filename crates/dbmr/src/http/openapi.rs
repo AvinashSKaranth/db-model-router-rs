@@ -102,7 +102,7 @@ fn schemas_for(model: &Model) -> (Value, Value) {
     let mut create_props = Map::new();
     let mut required = Vec::new();
     for (col, rules) in model.structure() {
-        if model.hidden_columns().contains(col) || opts.safe_delete.as_deref() == Some(col) {
+        if model.is_hidden_column(col) || opts.safe_delete.as_deref() == Some(col) {
             continue;
         }
         let (mut schema, req) = column_schema(rules);
@@ -433,7 +433,7 @@ fn collection_ops(
     }
     let options_desc = if o.filters {
         format!(
-            "Allowed methods for {name} collection (includes custom DISCOVER method for column cardinality discovery and autocomplete)"
+            "Allowed methods for {name} collection (includes custom DISCOVER method for column cardinality discovery and autocomplete; POST with the header X-HTTP-Method-Override: DISCOVER is the same call for proxies that reject custom methods)"
         )
     } else {
         format!("Allowed methods for {name} collection")

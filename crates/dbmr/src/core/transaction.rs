@@ -13,7 +13,7 @@
 //! ```
 
 use crate::core::adapter::{DatabaseAdapter, TransactionAdapter};
-use crate::core::error::Result;
+use crate::core::error::{AppError, Result};
 use crate::core::events::EventSink;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,9 @@ pub(crate) struct PendingEvent {
 pub(crate) struct TxShared {
     adapter: Arc<dyn TransactionAdapter>,
     events: Mutex<Vec<PendingEvent>>,
+    /// Ids of the open savepoints, outermost first; position `i` is `sp_<i + 1>`.
+    open: Mutex<Vec<u64>>,
+    next_id: std::sync::atomic::AtomicU64,
 }
 
 impl TxShared {
@@ -42,7 +45,10 @@ impl TxShared {
 /// `commit` rolls back once every model bound via `with_tx` is dropped too.
 pub struct Transaction {
     shared: Arc<TxShared>,
+    /// 0 for the transaction itself, else the savepoint's `sp_<depth>` number.
     depth: usize,
+    /// Identity of this savepoint: a later one may reuse the depth, never the id.
+    id: u64,
     mark: usize,
 }
 
@@ -58,8 +64,11 @@ impl Transaction {
             shared: Arc::new(TxShared {
                 adapter,
                 events: Mutex::new(Vec::new()),
+                open: Mutex::new(Vec::new()),
+                next_id: std::sync::atomic::AtomicU64::new(1),
             }),
             depth: 0,
+            id: 0,
             mark: 0,
         })
     }
@@ -78,21 +87,70 @@ impl Transaction {
         self.shared.events.lock().map_or(0, |g| g.len())
     }
 
-    /// Open a nested savepoint (`SAVEPOINT sp_<n>`); it shares the event buffer.
+    fn ended(&self) -> AppError {
+        AppError::Internal(format!("Savepoint sp_{} is no longer active.", self.depth))
+    }
+
+    /// Give up this handle's place among the open savepoints (and every one after it).
+    fn close(&self) {
+        if let Ok(mut open) = self.shared.open.lock() {
+            if let Some(i) = open.iter().position(|id| *id == self.id) {
+                open.truncate(i);
+            }
+        }
+    }
+
+    /// Whether this handle's savepoint is still open (the transaction itself always is).
+    fn active(&self) -> bool {
+        self.depth == 0
+            || self
+                .shared
+                .open
+                .lock()
+                .is_ok_and(|open| open.contains(&self.id))
+    }
+
+    /// Open a savepoint (`SAVEPOINT sp_<n>`); it shares the event buffer. `n` counts the
+    /// savepoints open on the transaction, so two taken from the same handle nest
+    /// (`sp_1`, `sp_2`) instead of sharing a name. Committing or rolling back one ends
+    /// every savepoint opened after it.
     ///
     /// # Errors
-    /// Database error.
+    /// Database error, or this handle's savepoint has already ended.
     pub async fn savepoint(&self) -> Result<Transaction> {
-        let depth = self.depth + 1;
-        self.shared
-            .adapter
-            .query(&format!("SAVEPOINT sp_{depth}"), &[])
-            .await?;
-        Ok(Self {
+        if !self.active() {
+            return Err(self.ended());
+        }
+        let id = self
+            .shared
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The place is taken before the query runs, so concurrent calls get their own name.
+        let depth = {
+            let mut open = self
+                .shared
+                .open
+                .lock()
+                .map_err(|_| AppError::Internal("Transaction state is poisoned.".into()))?;
+            open.push(id);
+            open.len()
+        };
+        let sp = Self {
             shared: self.shared.clone(),
             depth,
+            id,
             mark: self.buffered(),
-        })
+        };
+        if let Err(e) = self
+            .shared
+            .adapter
+            .query(&format!("SAVEPOINT sp_{depth}"), &[])
+            .await
+        {
+            sp.close();
+            return Err(e);
+        }
+        Ok(sp)
     }
 
     /// Commit. Top level: `COMMIT`, then emit every buffered event. Savepoint: `RELEASE`.
@@ -101,10 +159,14 @@ impl Transaction {
     /// Database error (buffered events are then discarded).
     pub async fn commit(self) -> Result<()> {
         if self.depth > 0 {
+            if !self.active() {
+                return Err(self.ended());
+            }
             self.shared
                 .adapter
                 .query(&format!("RELEASE SAVEPOINT sp_{}", self.depth), &[])
                 .await?;
+            self.close();
             return Ok(());
         }
         let res = self.shared.adapter.commit().await;
@@ -127,6 +189,9 @@ impl Transaction {
     /// # Errors
     /// Database error.
     pub async fn rollback(self) -> Result<()> {
+        if !self.active() {
+            return Err(self.ended());
+        }
         if let Ok(mut g) = self.shared.events.lock() {
             g.truncate(self.mark);
         }
@@ -135,6 +200,7 @@ impl Transaction {
                 .adapter
                 .query(&format!("ROLLBACK TO SAVEPOINT sp_{}", self.depth), &[])
                 .await?;
+            self.close();
             return Ok(());
         }
         self.shared.adapter.rollback().await

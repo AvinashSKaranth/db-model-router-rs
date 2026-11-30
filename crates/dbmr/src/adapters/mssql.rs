@@ -1,6 +1,6 @@
 use crate::adapters::compiler::{
     compile_distinct, compile_order_by, compile_update, compile_where, format_bulk_saved_message,
-    format_remove_message, Slots, SqlDialect,
+    format_remove_message, int_or_text, Slots, SqlDialect,
 };
 use crate::core::adapter::{DatabaseAdapter, PoolConfig, TransactionAdapter};
 use crate::core::error::{AppError, Result};
@@ -223,8 +223,10 @@ fn to_sql_param<'a>(val: &'a DbValue) -> Box<dyn ToSql + Sync + 'a> {
     match val {
         DbValue::Null => Box::new(Option::<&str>::None),
         DbValue::Bool(b) => Box::new(*b),
-        #[allow(clippy::cast_possible_truncation)]
-        DbValue::Int(i) => Box::new(*i as i64),
+        DbValue::Int(i) => match int_or_text(*i) {
+            Ok(n) => Box::new(n),
+            Err(s) => Box::new(s),
+        },
         DbValue::Float(f) => Box::new(*f),
         DbValue::Decimal(d) => Box::new(d.to_string()),
         DbValue::Text(s) => Box::new(s.as_str()),
@@ -359,7 +361,7 @@ impl DatabaseAdapter for MssqlAdapter {
         let total = self.count(table, filter, safe_delete).await?;
         let options = GetOptions {
             limit: Some(size),
-            offset: Some(page * size),
+            offset: Some(page.saturating_mul(size)),
             count: false,
         };
         let mut res = self.get(table, filter, sort, safe_delete, options).await?;

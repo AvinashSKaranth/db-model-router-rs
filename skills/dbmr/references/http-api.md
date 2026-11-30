@@ -19,7 +19,7 @@ use dbmr::http::{create_model_router_with, health_router, openapi, openapi_route
 | DISCOVER | Discover filterable columns & cardinality/enum values | 405 |
 | QUERY | List, params in JSON body | Same as GET |
 | POST | One object: single insert. `{"data":[...]}`: bulk insert | Single insert; path id ignored |
-| PUT | Bulk update/upsert `{"data":[...]}` (400 without) | Update row id (404 if not visible) |
+| PUT | Bulk update by PK, unknown ids skipped `{"data":[...]}` (400 without) | Update row id (404 if not visible) |
 | PATCH | 405 | Partial update (404 if not visible) |
 | DELETE | Delete by filter body (400 if empty) | Delete row id (404 if not visible) |
 
@@ -41,6 +41,7 @@ The custom HTTP method `DISCOVER /` discovers filterable columns and distinct va
   - For searchable columns, queries require at least 3 characters (`< 3` chars returns empty `values: []`).
   - Returns `{"column": "col", "mode": "searchable", "values": [...]}` matching the search term.
 - Anchored exclusively on collection route (`/`). Attempting `DISCOVER /{id}` returns `405 Method Not Allowed`.
+- **Method override**: `POST /` with the header `X-HTTP-Method-Override: DISCOVER` is served as `DISCOVER /` (Node's HTTP parser, so the Vite dev proxy, and some load balancers reject the custom method). Only `DISCOVER` can be overridden; the same header on `POST /{id}` is `405`.
 - Hidden columns return `422 Unprocessable Entity`.
 - Can be disabled with `RouterOptions { filters: false, .. }` (returns 405).
 

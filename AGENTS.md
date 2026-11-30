@@ -21,6 +21,7 @@ Following crate consolidation, all library modules live in `crates/dbmr/src/`:
 
 1. **Undeclared Scope Columns Rejected at Build Time**:
    - `ModelBuilder::build()` validates that every column named in `options.require_scope` is explicitly declared in `self.structure`.
+   - This check runs before managed columns (version, soft-delete, timestamps) are added, so a column the model adds by itself does not count. `hidden` and `search_columns` must name declared columns (or the PK), and an empty unique key is rejected.
    - If an undeclared column is supplied, `build()` fails with `AppError::Validation`.
    - The schema compiler and loader (`model_from_meta`) must carry `require_scope` from schema definitions.
 
@@ -31,7 +32,7 @@ Following crate consolidation, all library modules live in `crates/dbmr/src/`:
    - In item `DELETE`, mutations MUST affect at most one row and use `FilterExpr::eq(pk, literal)`.
 
 3. **Atomic Scoped Writes & Re-reads**:
-   - In `core/model.rs`, optimistic locking updates (`locked_write`) MUST include `self.scope(ctx)?` directly in the SQL `UPDATE ... WHERE ...` statement.
+   - In `core/model.rs`, every update, patch and guarded upsert (`guarded_write`, `patch`, `patch_locked`) MUST include `self.scope(ctx)?` directly in the SQL `UPDATE ... WHERE ...` statement.
    - Any re-fetch (`resolve_record`) MUST also append `self.scope(ctx)?` to the primary key filter.
 
 4. **Hidden Columns Are Case-Insensitive & Trimmed**:
@@ -52,6 +53,34 @@ Following crate consolidation, all library modules live in `crates/dbmr/src/`:
    - For models with $\le 100$ columns, discovery is pre-warmed on application start and served from an in-memory cache, eliminating repetitive database queries for fixed column lookups.
    - Targeting hidden or encrypted columns returns `422 Unprocessable Entity`.
    - `OPTIONS` requests on collection and item routes return `200 OK` with RFC 9110 `Allow` headers dynamically reflecting enabled `RouterOptions`.
+   - `POST /:resource` with `X-HTTP-Method-Override: DISCOVER` is served as `DISCOVER` (proxies that reject custom methods). No other method can be overridden, and the header on an item route MUST return `405` before any insert can happen.
+
+8. **Update and Patch Target the Primary Key Only**:
+   - `Model::update` / `update_many` / `patch` MUST go through `update_where` with a primary-key filter (plus `self.scope(ctx)?`). They never insert and never follow another unique key; alternate conflict keys belong to `upsert` only.
+   - `patch` writes only the supplied columns; it MUST NOT read, merge and re-write the whole row.
+
+9. **Mass-Delete Guard Rejects Criteria That Match Everything**:
+   - `remove` MUST reject (`400`) any criteria for which `FilterExpr::is_unbounded()` is true (no conditions, an empty OR-group next to others, `NOT IN ()`, a `LIKE` pattern of only `%`) unless `allow_destructive` is set, and MUST evaluate this before the scope is ANDed in. It is a guard against accidents, not a proof: `{"id": ">0"}` or `IS NOT NULL` still pass.
+   - The guard only decides whether the call is allowed. The predicate that runs is always the caller's (`normalized()`), never a wider one.
+   - Reads call `FilterExpr::normalized()` before search expansion and again after `before_find`, before the scope, so every adapter treats `[[a], []]` as `a`.
+   - `filter::condition` turns every `LIKE` / `NOT LIKE` operand into text, so no adapter can build an empty (match-all) pattern from a number or null.
+
+10. **Write Input Is Plaintext**:
+   - `encryption::serialize_value` MUST encrypt a value that looks like an `enc:vN:` envelope like any other string. An envelope is never stored as received.
+
+11. **Nested Path Parameters Are Scope**:
+   - `scope_path` in `http/router.rs` adds the parameters of an enclosing route (`/authors/{author_id}/books`) to `ctx.scope` for every method. The model therefore applies them after `before_find`, as literals, to reads, DISCOVER, update/patch/delete targets and inserted values. They MUST NOT be merged into the query payload that `parse_filter_value` reads.
+   - A parameter that names no declared column, or a hidden or encrypted one, MUST return `422`; a parameter named like the primary key is ignored; an application `Scope` for the same column wins.
+
+12. **Scope Never Rewrites the Row Identity**:
+   - `apply_scope` MUST skip the primary key: a scope on it is a predicate ANDed to the key filter, not a value written into the row before the key filter is built.
+   - `strip_unknown` MUST keep the primary key even when it is not declared in `structure`.
+
+13. **Bulk Events and `after_bulk`**:
+   - A bulk event carries only the rows that were written (`guarded_batch` reports them). `after_bulk` runs after the write is stored and outside its transaction; its error is returned but does not undo the write.
+
+14. **Hidden Means Hidden Everywhere**:
+   - `conceal` removes dotted hidden names (`profile.ssn`) from inside the JSON column, and `summary_json` leaves the id out when the primary key is hidden.
 
 ---
 

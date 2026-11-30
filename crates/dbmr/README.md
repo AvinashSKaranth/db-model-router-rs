@@ -24,7 +24,7 @@ Add `dbmr` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dbmr = "0.0.3"        # features: sqlite (default), postgres, mysql, etc.
+dbmr = "0.0.4"        # features: sqlite (default), postgres, mysql, etc.
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
@@ -60,6 +60,7 @@ Every `create_model_router(model)` router automatically exposes both individual 
 | `GET` | `/resources` | Bulk | Query params (`?page=0&size=30&...`) | `{"data": [...], "count": total}` |
 | `OPTIONS` | `/resources` | Discovery | None | Allowed methods `{"resource": "collection", "methods": [...]}` + `Allow` header |
 | `DISCOVER` | `/resources` | Discovery | Query params (`?column=col&q=term`) or JSON body (`{"column":"col","query":"term"}`) | `{"columns": [...]}` or `{"column": "col", "values": [...]}` |
+| `POST` + `X-HTTP-Method-Override: DISCOVER` | `/resources` | Discovery | Same as `DISCOVER` | Same as `DISCOVER`. For proxies that reject custom methods (Node's HTTP parser, so the Vite dev proxy; some load balancers) |
 | `POST` | `/resources` | Individual | `{ "title": "My Post" }` | Created record `{ "id": 1, ... }` |
 | `POST` | `/resources` | Bulk | `{"data": [{ "title": "P1" }, { "title": "P2" }]}` | `{"rows": 2, "message": "...", "type": "success"}` |
 | `PUT` | `/resources` | Bulk | `{"data": [{ "id": 1, ... }, { "id": 2, ... }]}` | `{"rows": 2, "message": "...", "type": "success"}` |
@@ -75,6 +76,14 @@ Every `create_model_router(model)` router automatically exposes both individual 
 >
 > **OPTIONS Route**:
 > `OPTIONS` requests on both collection (`/resources`) and item (`/resources/:id`) routes return `200 OK` with an RFC 9110 `Allow` header and a JSON body describing the available HTTP methods based on active `RouterOptions`.
+>
+> **Status codes**: every successful call answers `200 OK`, including a single-record `POST` (it returns the stored record; there is no `201 Created` and no `Location` header). This matches the Node `db-model-router` routes.
+>
+> **Update never inserts**: `PUT /resources/:id` and bulk `PUT /resources` change the rows their primary keys name. An unknown id is `404` on the item route and is skipped (not counted in `rows`, not in the change event) in a bulk call. A bulk row that exists outside the caller's scope fails the whole call with `404`, a row repeating another row's unique key with `409`, and on a versioned model a row without its version with `428`. Use `Model::upsert` for insert-or-update.
+>
+> **Nested routes**: path parameters of an enclosing route (`/authors/{author_id}/books`) join the request's row scope. They confine lists, item reads, `DISCOVER`, updates and deletes to that parent and are written into inserted rows; they are plain values, never filter operators. A parameter that names no declared column is `422`.
+>
+> **Method override**: only `DISCOVER` can be overridden, only on `POST`, only on the collection route. `POST /resources/:id` with the header is `405`.
 
 ---
 

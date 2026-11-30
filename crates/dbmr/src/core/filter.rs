@@ -102,6 +102,30 @@ impl FilterExpr {
         self
     }
 
+    /// Drop empty OR-groups when at least one group has conditions, so every adapter
+    /// reads `[[a], []]` as `a` (SQL already does; key-value stores would match all).
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        if self.groups.iter().any(|g| !g.is_empty()) {
+            self.groups.retain(|g| !g.is_empty());
+        }
+        self
+    }
+
+    /// Whether the filter can match every row: no groups, or an OR-group made only of
+    /// conditions that are always true (none at all, `NOT IN ()`, `LIKE '%'`).
+    // ponytail: catches the tautologies the parser can produce, not `id >= 0`; a
+    // row-count cap on delete is the upgrade if that matters.
+    #[must_use]
+    pub fn is_unbounded(&self) -> bool {
+        let always_true = |c: &Condition| match (&c.operator, &c.value) {
+            (Operator::NotIn, DbValue::Json(Value::Array(a))) => a.is_empty(),
+            (Operator::Like, v) => v.to_string().trim_matches('%').is_empty(),
+            _ => false,
+        };
+        self.groups.is_empty() || self.groups.iter().any(|g| g.iter().all(always_true))
+    }
+
     /// Parse a JSON criteria value with the HTTP/Node rules (§22): `{"age": ">30"}`,
     /// `[1,2]` (pk IN), `{"filter": [[["age", ">", 30]]]}`.
     ///
@@ -366,6 +390,13 @@ pub fn condition(column: &str, operator: Operator, value: DbValue) -> Condition 
                 }
             }
             other => (op, DbValue::Json(Value::Array(vec![other.to_json()]))),
+        },
+        // A pattern is text on every adapter: a number or null operand must not turn
+        // into an empty (match-all) pattern in the stores that build a regex from it.
+        (op @ (Operator::Like | Operator::NotLike), v) => match v {
+            DbValue::Text(_) => (op, v),
+            DbValue::Null => (op, DbValue::Text(String::new())),
+            other => (op, DbValue::Text(other.to_string())),
         },
         (op, v) => (op, v),
     };

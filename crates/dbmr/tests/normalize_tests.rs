@@ -185,13 +185,17 @@ fn model_meta_excludes_managed_columns_and_sorts_tables() {
     let metas = schema_to_model_meta(&s);
     assert_eq!(metas[0].table, "orgs");
     assert_eq!(metas[0].primary_key, "org_id");
-    assert_eq!(metas[0].structure.keys().collect::<Vec<_>>(), ["name"]);
+    // The pk keeps its rule (item routes read its type from it).
+    assert_eq!(
+        metas[0].structure.keys().collect::<Vec<_>>(),
+        ["org_id", "name"]
+    );
 
     let posts = &metas[1];
-    // pk, timestamps, softDelete and auto_increment columns are not part of the structure.
+    // timestamps, softDelete and non-pk auto_increment columns are not part of the structure.
     assert_eq!(
         posts.structure.keys().collect::<Vec<_>>(),
-        ["org_id", "title"]
+        ["id", "org_id", "title"]
     );
     assert_eq!(posts.option.safe_delete.as_deref(), Some("deleted"));
     assert_eq!(posts.option.created_at.as_deref(), Some("created"));
@@ -232,8 +236,8 @@ fn model_meta_skips_required_auto_increment_and_defaults_missing_parts() {
     assert!(!print_schema(&s).contains("\"unique\""));
     let m = &schema_to_model_meta(&s)[0];
     assert_eq!(m.structure.keys().collect::<Vec<_>>(), ["name"]);
-    assert!(m.unique.is_empty());
-    assert!(m.option.search_columns.is_empty());
+    assert_eq!(m.unique, [] as [std::vec::Vec<std::string::String>; 0]);
+    assert_eq!(m.option.search_columns, [] as [std::string::String; 0]);
     assert!(m.option.created_at.is_none() && m.option.modified_at.is_none());
 }
 
@@ -281,7 +285,7 @@ fn serde_defaults_fill_missing_fields() {
     }))
     .unwrap();
     assert_eq!(s.tables["t"].pk, "id");
-    assert!(s.relationships.is_empty());
+    assert_eq!(s.relationships, [] as [dbmr::schema::RelationshipDef; 0]);
     let o = s.options.unwrap();
     assert_eq!(o.session, "memory");
     assert!(o.rate_limiting && o.helmet && o.logger && o.saas_structure);

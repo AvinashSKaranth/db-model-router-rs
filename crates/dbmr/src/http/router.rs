@@ -29,6 +29,7 @@
 //! | `GET/QUERY /` | `list` → `{data, count}` |
 //! | `OPTIONS /` | allowed collection methods + `Allow` header |
 //! | `DISCOVER /` | `filters` → column discovery and enum values based on cardinality |
+//! | `POST /` + `X-HTTP-Method-Override: DISCOVER` | same as `DISCOVER /` (for proxies that reject custom methods) |
 //! | `POST /` | `insert` for an object body, `insert_many` for `{data: [...]}` |
 //! | `PUT /` | `update_many` on `{data: [...]}` |
 //! | `DELETE /` | `remove` (non-empty body required) |
@@ -67,6 +68,19 @@ pub const BODY_LIMIT: usize = 16 * 1024 * 1024;
 /// Path parameter name used internally for the record id (avoids clashing with
 /// parameters of an enclosing nested router).
 const ID_PARAM: &str = "__dbmr_id";
+/// `POST` with this header set to `DISCOVER` is served as `DISCOVER` on the collection
+/// route. Node's HTTP parser (Vite dev proxy) and some load balancers reject the method.
+pub const METHOD_OVERRIDE_HEADER: &str = "x-http-method-override";
+
+/// `POST` + `X-HTTP-Method-Override: DISCOVER`. No other method can be overridden.
+fn discover_override(req: &Request) -> bool {
+    req.method() == Method::POST
+        && req
+            .headers()
+            .get(METHOD_OVERRIDE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("DISCOVER"))
+}
 
 /// Maximum distinct values for a column to be treated as a fixed enum.
 pub const CARDINALITY_FIXED_LIMIT: usize = 50;
@@ -362,6 +376,17 @@ pub fn create_model_router_with(model: impl Into<Arc<Model>>, options: RouterOpt
 pub fn error_response(err: &AppError) -> Response {
     let code = err.status_code();
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if code >= 500 {
+        // The client gets a generic message. Error level carries the class only: driver
+        // and hook messages can quote submitted values, so the text is debug level.
+        let kind = match err {
+            AppError::Database(_) => "database",
+            AppError::Encryption(_) => "encryption",
+            _ => "internal",
+        };
+        tracing::error!("[db-model-router] {kind} error answered with {code}");
+        tracing::debug!("[db-model-router] {}", err.message().escape_debug());
+    }
     let message = if (400..500).contains(&code) {
         if err.message().is_empty() {
             "Bad request"
@@ -508,12 +533,16 @@ fn record_json(m: &Model, rec: Option<RowMap>) -> Response {
     with_etag(ok_json(v.clone()), m, &v)
 }
 
-fn summary_json(s: &WriteSummary) -> Response {
+/// Write summary; the id of a single written row is left out when the key is hidden.
+fn summary_json(model: &Model, s: &WriteSummary) -> Response {
     let mut m = Map::new();
     m.insert("rows".into(), json!(s.rows));
     m.insert("message".into(), json!(s.message));
     m.insert("type".into(), json!("success"));
-    if let Some(id) = &s.id {
+    if let Some(id) =
+        s.id.as_ref()
+            .filter(|_| !model.is_hidden_column(model.pk()))
+    {
         m.insert("id".into(), id.to_json());
     }
     ok_json(Value::Object(m))
@@ -868,29 +897,11 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
         }
     }
 
-    // Carry nested path parameters into filter criteria (e.g. /authors/{author_id}/books)
-    let mut path_filter = FilterExpr::empty();
-    for (k, v) in &req.params {
-        if let Some(col_type) = model.structure().get(k) {
-            if let Some(s) = v.as_str() {
-                let db_val = coerce_path_param(col_type, s);
-                path_filter = path_filter.and(k, Operator::Eq, db_val);
-            }
-        }
-    }
-    let has_path_filter = !path_filter.is_empty();
-    let extra_filter = if has_path_filter {
-        Some(&path_filter)
-    } else {
-        None
-    };
-
     // Shared cache can only be used if model requires no scope, has no before_find hook,
-    // request has no tenant scope, and there are no nested path parameters filtering the table.
+    // and the request has no scope (a tenant scope or nested path parameters).
     let can_use_shared_cache = model.options().require_scope.is_empty()
         && !model.has_before_find()
-        && req.ctx.scope.is_empty()
-        && !has_path_filter;
+        && req.ctx.scope.is_empty();
 
     if can_use_shared_cache {
         let is_cache_fresh = |c: &DiscoveryCache| match st.options.discovery_cache_ttl {
@@ -1009,13 +1020,7 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
 
         // Probe cardinality with limit CARDINALITY_PROBE_LIMIT
         let probe = model
-            .distinct_values_with_filter(
-                &col,
-                extra_filter,
-                None,
-                CARDINALITY_PROBE_LIMIT,
-                &req.ctx,
-            )
+            .distinct_values(&col, None, CARDINALITY_PROBE_LIMIT, &req.ctx)
             .await
             .map_err(|e| error_response(&e))?;
 
@@ -1038,7 +1043,7 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
                 }
 
                 let matches = model
-                    .distinct_values_with_filter(&col, extra_filter, Some(&query_str), 20, &req.ctx)
+                    .distinct_values(&col, Some(&query_str), 20, &req.ctx)
                     .await
                     .map_err(|e| error_response(&e))?;
 
@@ -1082,13 +1087,7 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
     let mut col_metas = Vec::with_capacity(model.structure().len() + 1);
     for (col, col_type) in visible_cols {
         let probe = model
-            .distinct_values_with_filter(
-                &col,
-                extra_filter,
-                None,
-                CARDINALITY_PROBE_LIMIT,
-                &req.ctx,
-            )
+            .distinct_values(&col, None, CARDINALITY_PROBE_LIMIT, &req.ctx)
             .await
             .map_err(|e| error_response(&e))?;
 
@@ -1109,18 +1108,31 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
     Ok(ok_json(full_resp))
 }
 
-fn coerce_path_param(col_type: &str, raw: &str) -> DbValue {
-    let lower = col_type.to_ascii_lowercase();
-    if lower.contains("int") {
-        if let Ok(n) = raw.parse::<i128>() {
-            return DbValue::Int(n);
+/// Parameters of an enclosing nested route (`/authors/{author_id}/books`) join the
+/// request's row scope, so the path confines reads and writes alike: lists, item
+/// lookups, DISCOVER, the rows an update or delete may touch, and the value written on
+/// insert. The model applies the scope after `before_find`, as a literal `=` (`%`, `!5`
+/// or `>=0` in the path are plain values).
+///
+/// A parameter must name a declared, visible column (else `422`): silently ignoring one
+/// would serve every parent's rows under any parent's URL. A parameter named like the
+/// primary key is left alone (the item id decides), and a [`Scope`] set by the
+/// application for the same column wins.
+fn scope_path(st: &ModelRouterState, req: &mut Req) -> Result<(), Response> {
+    let model = &st.model;
+    for (k, v) in &req.params {
+        if k == model.pk() {
+            continue;
         }
-    } else if lower.contains("bool") {
-        if let Ok(b) = raw.parse::<bool>() {
-            return DbValue::Bool(b);
+        check_client_columns(st, [k.as_str()])?;
+        if model.is_encrypted_column(k) {
+            return Err(invalid_filter());
+        }
+        if !req.ctx.scope.contains_key(k) {
+            req.ctx.scope.insert(k.clone(), v.clone());
         }
     }
-    DbValue::Text(raw.to_string())
+    Ok(())
 }
 
 async fn collection(
@@ -1138,10 +1150,17 @@ async fn collection_inner(
     params: HashMap<String, String>,
     req: Request,
 ) -> Result<Response, Response> {
-    let req = read_request(params, req).await?;
+    let discover = discover_override(&req);
+    let mut req = read_request(params, req).await?;
+    scope_path(st, &mut req)?;
     let (m, ctx, opts) = (&st.model, &req.ctx, &st.options);
     let allowed = allowed_collection_methods(opts);
-    let res = match req.method.as_str() {
+    let method = if discover {
+        "DISCOVER"
+    } else {
+        req.method.as_str()
+    };
+    let res = match method {
         "OPTIONS" => {
             return Ok(options_response("collection", &allowed));
         }
@@ -1156,7 +1175,7 @@ async fn collection_inner(
                 return Err(method_not_allowed(&allowed));
             }
             let input = if req.method == Method::GET {
-                merge(&[&req.query, &req.params])
+                merge(&[&req.query])
             } else {
                 merge(&[&req.query, &req.body_map()])
             };
@@ -1202,7 +1221,7 @@ async fn collection_inner(
             if r.is_ok() {
                 st.invalidate_discovery_cache().await;
             }
-            r.map(|s| summary_json(&s))
+            r.map(|s| summary_json(m, &s))
         }
         "DELETE" => {
             if !opts.bulk_delete {
@@ -1217,7 +1236,7 @@ async fn collection_inner(
             if r.is_ok() {
                 st.invalidate_discovery_cache().await;
             }
-            r.map(|s| summary_json(&s))
+            r.map(|s| summary_json(m, &s))
         }
         _ => return Err(method_not_allowed(&allowed)),
     };
@@ -1229,10 +1248,6 @@ async fn item(
     params: Option<Path<HashMap<String, String>>>,
     req: Request,
 ) -> Response {
-    let allowed = allowed_item_methods(&st.options);
-    if req.method().as_str() == "DISCOVER" {
-        return method_not_allowed(&allowed);
-    }
     item_inner(&st, params.map(|p| p.0).unwrap_or_default(), req)
         .await
         .unwrap_or_else(|r| r)
@@ -1244,10 +1259,12 @@ async fn item_inner(
     req: Request,
 ) -> Result<Response, Response> {
     let allowed = allowed_item_methods(&st.options);
-    if req.method().as_str() == "DISCOVER" {
+    // DISCOVER is a collection route; an overridden POST must not fall through to insert.
+    if req.method().as_str() == "DISCOVER" || discover_override(&req) {
         return Err(method_not_allowed(&allowed));
     }
-    let req = read_request(params, req).await?;
+    let mut req = read_request(params, req).await?;
+    scope_path(st, &mut req)?;
     let (m, ctx, opts) = (&st.model, &req.ctx, &st.options);
 
     if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
@@ -1274,9 +1291,9 @@ async fn item_inner(
                 return Err(method_not_allowed(&allowed));
             }
             let mut input = if req.method == Method::GET {
-                merge(&[&req.query, &req.params])
+                merge(&[&req.query])
             } else {
-                merge(&[&req.query, &req.body_map(), &req.params])
+                merge(&[&req.query, &req.body_map()])
             };
             if let Value::Object(o) = &mut input {
                 o.remove(pk_name);
@@ -1371,7 +1388,7 @@ async fn item_inner(
                 }
                 Ok(s) => {
                     st.invalidate_discovery_cache().await;
-                    Ok(summary_json(&s))
+                    Ok(summary_json(m, &s))
                 }
                 Err(e) => Err(e),
             }

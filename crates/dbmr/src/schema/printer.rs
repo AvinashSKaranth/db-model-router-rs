@@ -53,6 +53,15 @@ pub fn print_schema(schema: &Schema) -> String {
             table_def.insert("require_scope".to_string(), json!(scope));
         }
 
+        // Dropping these on a round-trip would un-hide columns and turn locking off.
+        if let Some(hidden) = &table.hidden {
+            table_def.insert("hidden".to_string(), json!(hidden));
+        }
+
+        if let Some(version) = &table.version {
+            table_def.insert("version".to_string(), json!(version));
+        }
+
         if let Some(p) = &table.parent {
             table_def.insert("parent".to_string(), json!(p));
         } else {

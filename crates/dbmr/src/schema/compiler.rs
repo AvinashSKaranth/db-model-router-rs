@@ -30,6 +30,11 @@ pub fn schema_to_model_meta(schema: &Schema) -> Vec<ModelMeta> {
             }
 
             let mut structure = IndexMap::new();
+            // The primary key keeps its rule: item routes read its type from it
+            // (`/users/{id}` parses an integer for `integer` / `auto_increment`).
+            if let Some(rule) = table_def.columns.get(&table_def.pk) {
+                structure.insert(table_def.pk.clone(), rule.clone());
+            }
             for (col_name, rule) in &table_def.columns {
                 if !exclude_set.contains(col_name.as_str()) {
                     let base_type = rule.strip_prefix("required|").unwrap_or(rule.as_str());

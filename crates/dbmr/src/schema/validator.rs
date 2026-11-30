@@ -159,6 +159,20 @@ pub fn validate_schema(raw: &serde_json::Value) -> Result<(), SchemaValidationEr
     }
 }
 
+/// Every key `parse_schema` reads from a table definition.
+const TABLE_KEYS: &[&str] = &[
+    "columns",
+    "pk",
+    "unique",
+    "softDelete",
+    "search_columns",
+    "parent",
+    "timestamps",
+    "hidden",
+    "version",
+    "require_scope",
+];
+
 fn validate_tables(
     tables: &serde_json::Map<String, serde_json::Value>,
     errors: &mut Vec<ValidationError>,
@@ -174,6 +188,44 @@ fn validate_tables(
             });
             continue;
         };
+
+        // A misspelled option (`requireScope`, `soft_delete`) must not load as "off".
+        for key in table_obj.keys() {
+            if !TABLE_KEYS.contains(&key.as_str()) {
+                errors.push(ValidationError {
+                    path: format!("{base_path}.{key}"),
+                    message: format!(
+                        "Unknown key \"{key}\" in table \"{table_name}\". Allowed: {}",
+                        TABLE_KEYS.join(", ")
+                    ),
+                });
+            }
+        }
+
+        // `timestamps` is `{created_at?, modified_at?}` naming columns; anything else
+        // used to load with timestamps silently off.
+        if let Some(ts) = table_obj.get("timestamps").filter(|t| !t.is_null()) {
+            let path = format!("{base_path}.timestamps");
+            match ts.as_object() {
+                None => errors.push(ValidationError {
+                    path,
+                    message: format!("timestamps must be an object in table \"{table_name}\""),
+                }),
+                Some(obj) => {
+                    for (key, val) in obj {
+                        let known = matches!(key.as_str(), "created_at" | "modified_at");
+                        if !known || !(val.is_string() || val.is_null()) {
+                            errors.push(ValidationError {
+                                path: format!("{path}.{key}"),
+                                message: format!(
+                                    "timestamps accepts \"created_at\" and \"modified_at\" (column names) in table \"{table_name}\""
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         let Some(columns) = table_obj
             .get("columns")
@@ -307,11 +359,22 @@ fn validate_tables(
                             .filter_map(serde_json::Value::as_array)
                             .map(Vec::as_slice)
                             .collect()
+                    } else if unique_arr.is_empty() {
+                        Vec::new()
                     } else {
                         vec![unique_arr.as_slice()]
                     };
 
                 for (g, group) in groups.iter().enumerate() {
+                    // An empty key would be an upsert target that matches every row.
+                    if group.is_empty() {
+                        errors.push(ValidationError {
+                            path: format!("{base_path}.unique"),
+                            message: format!(
+                                "unique key must name at least one column in table \"{table_name}\""
+                            ),
+                        });
+                    }
                     for (i, entry_val) in group.iter().enumerate() {
                         let group_path =
                             if unique_arr.first().is_some_and(serde_json::Value::is_array) {

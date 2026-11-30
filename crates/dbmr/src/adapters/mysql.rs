@@ -1,6 +1,6 @@
 use crate::adapters::compiler::{
     compile_distinct, compile_order_by, compile_update, compile_where, format_bulk_saved_message,
-    format_remove_message, SqlDialect,
+    format_remove_message, int_or_text, SqlDialect,
 };
 use crate::core::adapter::{DatabaseAdapter, PoolConfig, TransactionAdapter};
 use crate::core::error::{AppError, Result};
@@ -530,8 +530,10 @@ fn bind_all<'a>(
         q = match v {
             DbValue::Null => q.bind(None::<String>),
             DbValue::Bool(b) => q.bind(*b),
-            #[allow(clippy::cast_possible_truncation)]
-            DbValue::Int(i) => q.bind(*i as i64),
+            DbValue::Int(i) => match int_or_text(*i) {
+                Ok(n) => q.bind(n),
+                Err(s) => q.bind(s),
+            },
             DbValue::Float(f) => q.bind(*f),
             DbValue::Decimal(d) => q.bind(*d),
             DbValue::Text(s) => q.bind(s.as_str()),

@@ -222,7 +222,7 @@ impl EncryptionMeta {
         self.columns.is_empty() && self.json_keys.is_empty()
     }
 
-    /// Encrypt configured fields in place. Null and already-enveloped values are skipped.
+    /// Encrypt configured fields in place. Null values are skipped.
     ///
     /// # Errors
     /// [`AppError::Encryption`] on cipher failure.
@@ -304,12 +304,13 @@ fn json_path_mut<'a>(v: &'a mut Value, path: &[String]) -> Option<&'a mut Value>
 }
 
 /// Node `serializeValue`: typed value to the plaintext that gets encrypted.
-/// Returns `None` for null or already-encrypted values (skip).
+/// Returns `None` for null (skip). Write input is always plaintext: a string that looks
+/// like an `enc:vN:` envelope is encrypted like any other, never stored as it is (an
+/// unauthenticated envelope would make every later read of the row fail).
 #[must_use]
 pub fn serialize_value(v: &DbValue, ty: &str) -> Option<String> {
     match v {
         DbValue::Null => None,
-        DbValue::Text(s) if is_encrypted(s) => None,
         _ if ty == "boolean" => Some(
             match v {
                 DbValue::Bool(b) => *b,

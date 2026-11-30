@@ -1,6 +1,6 @@
 use crate::adapters::compiler::{
     compile_distinct, compile_order_by, compile_update, compile_where, format_bulk_saved_message,
-    format_remove_message, Slots, SqlDialect,
+    format_remove_message, int_or_text, Slots, SqlDialect,
 };
 use crate::core::adapter::{DatabaseAdapter, PoolConfig, TransactionAdapter};
 use crate::core::error::{AppError, Result};
@@ -290,8 +290,10 @@ fn dbvalue_to_oracle(val: &DbValue) -> OracleValue {
         // oracle-rs never completes a BOOLEAN bind; 1/0 works for NUMBER(1) flags and
         // for Oracle 23ai BOOLEAN columns alike.
         DbValue::Bool(b) => OracleValue::Integer(i64::from(*b)),
-        #[allow(clippy::cast_possible_truncation)]
-        DbValue::Int(i) => OracleValue::Integer(*i as i64),
+        DbValue::Int(i) => match int_or_text(*i) {
+            Ok(n) => OracleValue::Integer(n),
+            Err(s) => OracleValue::String(s),
+        },
         DbValue::Float(f) => OracleValue::Float(*f),
         DbValue::Decimal(d) => OracleValue::String(d.to_string()),
         DbValue::Text(s) => OracleValue::String(s.clone()),
@@ -441,7 +443,7 @@ impl DatabaseAdapter for OracleAdapter {
         let total = self.count(table, filter, safe_delete).await?;
         let options = GetOptions {
             limit: Some(size),
-            offset: Some(page * size),
+            offset: Some(page.saturating_mul(size)),
             count: false,
         };
         let mut res = self.get(table, filter, sort, safe_delete, options).await?;

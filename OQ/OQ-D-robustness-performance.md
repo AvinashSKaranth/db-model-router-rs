@@ -29,7 +29,7 @@
 
 ## D2: Performance (PostgreSQL)
 
-**Harness:** `crates/dbmr-bench` (`cargo run -p dbmr-bench --release`, `DATABASE_URL` →
+**Harness:** `crates/dbmr-bench` (`cargo run -p dbmr-bench --release`, `DBMR_BENCH_DATABASE_URL` →
 `postgres:16`). It has 15 scenarios:
 - insert_single, 3 bulk scenarios, read_pk, find_filter, find_sort_limit, list_page;
 - update_pk, bulk_update, upsert, delete_pk, tx_multi, tx_rollback, jsonb_roundtrip.

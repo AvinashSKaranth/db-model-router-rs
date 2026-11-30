@@ -5,6 +5,77 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.0.4] - 2026-11-30
+
+### Changed (breaking)
+- `Model::update` / `update_many` (and `PUT /{id}`, bulk `PUT /`) change the row their primary
+  key names with one `UPDATE ... WHERE pk = ?`. They no longer go through the adapter upsert:
+  an unknown id is `None` (bulk: not counted in `rows`) instead of a new row, and a payload
+  carrying another row's unique key can no longer be routed to that row. Use `upsert` for
+  insert-or-update.
+- `Model::patch` without a scope or version column writes only the supplied columns through
+  `update_where` (before: read, merge, upsert of the whole row, which could undo a concurrent
+  change or bring a deleted row back).
+- Values that look like an `enc:vN:` envelope are encrypted like any other input. Before, they
+  were stored as received, so a forged one made every later read of the row fail with 500.
+- Bulk delete is refused (`400`) for criteria that can match every row even though they are
+  not empty: an empty OR-group next to others (`{"filter":[[...],[]]}`, `{"data":[{...},{}]}`),
+  `NOT IN ()`, `LIKE '%'`. Reads drop empty OR-groups on every adapter. With
+  `allow_destructive` the caller's predicate still runs as written. `LIKE` / `NOT LIKE`
+  operands are always text.
+- Path parameters of an enclosing nested route join the request's row scope: they confine
+  reads, `DISCOVER`, updates and deletes, are written into inserted rows, and are applied
+  after `before_find`. A parameter naming no declared (or a hidden / encrypted) column is `422`
+  on every method.
+- `update` / `update_many` check declared unique keys against other rows (`409`), and a scope
+  on the primary key no longer replaces the id of the row being written.
+- Bulk events carry only the rows that were written. `after_bulk` runs after the write is
+  stored; its error is returned but does not undo the write.
+- Item path ids beyond `i64` on an integer key are `404`.
+- `ModelBuilder::build` fails for `hidden` / `search_columns` naming undeclared columns, for an
+  empty unique key, and for a `require_scope` column that only exists because the model
+  manages it.
+- Schema: unknown table keys are an error (`requireScope`, `soft_delete` used to load with the
+  option silently off), `"unique": [[]]` is an error, `"unique": []` means no unique keys, and
+  the primary key keeps its rule in `ModelMeta.structure` (item routes need its type).
+- `Transaction::savepoint` names savepoints by the number open on the transaction, so two taken
+  from the same handle are `sp_1`, `sp_2`. Ending a savepoint ends those opened after it; using
+  such a handle is an error, also after its name has been taken by a newer savepoint.
+- `dbmr-bench` reads `DBMR_BENCH_DATABASE_URL` (not `DATABASE_URL`), works in the scratch schema
+  `dbmr_bench`, and no longer prints the connection string.
+
+### Added
+- `POST /` with `X-HTTP-Method-Override: DISCOVER` is served as `DISCOVER /`, for proxies that
+  reject the custom method (Node's HTTP parser / Vite dev proxy). Collection route only; the
+  header on `POST /{id}` is `405`.
+- Server errors (5xx) are logged: the error class at `error` level, the driver / hook message
+  (which can quote submitted values) at `debug` level.
+- Dotted names in `hidden` (`profile.ssn`) hide a key inside a JSON column; a hidden primary
+  key is left out of bulk write summaries. `Model::is_hidden_column`.
+
+### Fixed
+- DISCOVER search on PostgreSQL and MSSQL: the search placeholder was `$0` / `@P0` (or reused
+  the last filter parameter), and the search applied to the last OR-group only.
+- DISCOVER no longer probes dotted fields of an encrypted JSON column.
+- `QUERY` on a nested collection route ignored the path parameters; on `GET` they were parsed
+  for filter operators (`/authors/%25/books` matched every author); writes ignored them.
+- MySQL, MSSQL and Oracle bound integers beyond `i64` truncated (`/users/18446744073709551621`
+  addressed row 5); they bind as text like SQLite and PostgreSQL.
+- MSSQL / Oracle `list`: `page * size` overflow.
+- Relation includes and `belongs_to` checks of a model bound with `with_tx` run inside that
+  transaction (same adapter), instead of waiting for the connection it holds.
+- Upsert conflict keys with a null component are treated as incomplete.
+- Schema: `timestamps` must be `{created_at?, modified_at?}`; `TableDef` serializes
+  `softDelete`; hiding a managed column no longer fails to load.
+- `print_schema` dropped `hidden` and `version`.
+- `Cargo.lock` held dependencies that need Rust 1.88 / 1.89 although the workspace declares
+  1.85. Resolver 3 keeps the lockfile on 1.85-compatible versions; the MSRV job builds every
+  feature except `mongodb` with `--locked`. The `mongodb` feature needs Rust 1.88: the
+  driver releases that build on 1.85 pull in `hickory-proto` 0.25 and `time` < 0.3.47, which
+  carry open RustSec advisories.
+
 ## [0.0.1] - 2026-11-20
 
 ### Changed (breaking): row-level scope replaces override rules (ADR-0017)

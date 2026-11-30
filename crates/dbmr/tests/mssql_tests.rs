@@ -431,7 +431,7 @@ async fn cov_mssql_binds_paging_upsert_and_errors() {
         "{bad_login}"
     );
     let invalid = err(MssqlAdapter::connect("jdbc:sqlserver://;=;;").await);
-    assert!(!invalid.is_empty());
+    assert_ne!(invalid, "");
 }
 
 #[tokio::test]

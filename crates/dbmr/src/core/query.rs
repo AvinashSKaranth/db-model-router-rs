@@ -226,7 +226,12 @@ impl Query {
     /// Filter with `search` expanded over `search_columns`.
     #[must_use]
     pub(crate) fn effective_filter(&self, search_columns: &[String]) -> FilterExpr {
-        apply_search(self.filter.clone(), search_columns, self.search.as_deref())
+        // Normalised first: search fans out over every OR-group, empty ones included.
+        apply_search(
+            self.filter.clone().normalized(),
+            search_columns,
+            self.search.as_deref(),
+        )
     }
 
     /// `(page, size)` with Node defaults and clamping.

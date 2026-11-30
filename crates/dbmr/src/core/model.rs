@@ -120,6 +120,8 @@ pub struct Model {
     db: Arc<dyn DatabaseAdapter>,
     inner: Arc<ModelDef>,
     tx: Option<Arc<TxShared>>,
+    /// The adapter this model had before `with_tx` (to recognise same-database relations).
+    origin: Option<Arc<dyn DatabaseAdapter>>,
     reveal_hidden: bool,
 }
 
@@ -294,6 +296,22 @@ impl ModelBuilder {
     /// [`AppError::Validation`] for an unknown or malformed rule, or when a column is
     /// marked `encrypted` but no [`EncryptionConfig`] was supplied.
     pub fn build(mut self) -> Result<Model> {
+        // Checked against what the caller declared, before managed columns are added.
+        if let Some(c) = self
+            .options
+            .require_scope
+            .iter()
+            .find(|c| !self.structure.contains_key(c.as_str()))
+        {
+            return Err(undeclared(&self.table, "require_scope", c));
+        }
+        // An empty key would be an upsert target that matches every row.
+        if self.unique.iter().any(Vec::is_empty) {
+            return Err(AppError::Validation(format!(
+                "Model \"{}\" declares an empty unique key.",
+                self.table
+            )));
+        }
         // Columns the model manages are declared, so reads normalize and return them on
         // every adapter (an undeclared soft-delete flag reads 0/1 on some databases).
         let managed = [
@@ -309,6 +327,29 @@ impl ModelBuilder {
                     .or_insert_with(|| rule.to_string());
             }
         }
+        // A typo here would silently expose the column or break search. Managed columns
+        // (soft-delete flag, version, timestamps) count: a schema may hide them.
+        let known = |c: &String| {
+            let c = c.trim();
+            c.eq_ignore_ascii_case(self.primary_key.trim())
+                || self
+                    .structure
+                    .keys()
+                    .any(|k| k.trim().eq_ignore_ascii_case(c))
+        };
+        // `profile.dob` hides a key inside the declared JSON column `profile`.
+        let parent = |c: &String| c.split('.').next().unwrap_or(c).to_string();
+        if let Some(c) = self
+            .options
+            .hidden
+            .iter()
+            .find(|c| !known(c) && !known(&parent(c)))
+        {
+            return Err(undeclared(&self.table, "hidden", c));
+        }
+        if let Some(c) = self.options.search_columns.iter().find(|c| !known(c)) {
+            return Err(undeclared(&self.table, "search", c));
+        }
         let rules = self
             .structure
             .iter()
@@ -321,14 +362,6 @@ impl ModelBuilder {
                  Pass .encryption(EncryptionConfig::new(key, version, None)?) to the builder.",
                 self.table
             )));
-        }
-        for req_col in &self.options.require_scope {
-            if !self.structure.contains_key(req_col.as_str()) {
-                return Err(AppError::Validation(format!(
-                    "require_scope column \"{req_col}\" is not declared in model structure for table \"{}\"",
-                    self.table
-                )));
-            }
         }
         let defaults = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let strip_keys = self
@@ -351,6 +384,7 @@ impl ModelBuilder {
         Ok(Model {
             db: self.db,
             tx: None,
+            origin: None,
             reveal_hidden: false,
             inner: Arc::new(ModelDef {
                 table: CompactString::new(&self.table),
@@ -415,7 +449,23 @@ impl Model {
             db: tx.adapter(),
             inner: self.inner.clone(),
             tx: Some(tx.shared()),
+            origin: Some(self.origin.clone().unwrap_or_else(|| self.db.clone())),
             reveal_hidden: self.reveal_hidden,
+        }
+    }
+
+    /// A related model as this call must see it: inside this model's transaction when it
+    /// uses the same adapter (so it reads uncommitted rows and does not wait for the
+    /// connection the transaction holds), unchanged otherwise.
+    fn related(&self, other: &Model) -> Model {
+        match (&self.tx, &self.origin) {
+            (Some(tx), Some(origin)) if Arc::ptr_eq(origin, &other.db) => Model {
+                db: self.db.clone(),
+                tx: Some(tx.clone()),
+                origin: Some(origin.clone()),
+                ..other.clone()
+            },
+            _ => other.clone(),
         }
     }
 
@@ -495,7 +545,7 @@ impl Model {
         let pk = self.inner.rules.iter().find(|r| r.column == self.pk());
         if pk.is_some_and(|r| matches!(r.base_type.as_deref(), Some("integer" | "auto_increment")))
         {
-            return id.parse().ok().map(DbValue::Int);
+            return id.parse::<i64>().ok().map(|i| DbValue::Int(i.into()));
         }
         (!id.is_empty()).then(|| DbValue::from(id))
     }
@@ -538,7 +588,8 @@ impl Model {
     }
 
     fn strip_unknown(&self, row: &mut RowMap) {
-        row.retain(|k, _| self.inner.structure.contains_key(k.as_str()));
+        let pk = self.pk();
+        row.retain(|k, _| k.as_str() == pk || self.inner.structure.contains_key(k.as_str()));
     }
 
     /// Drop hidden columns from an outgoing record.
@@ -550,7 +601,50 @@ impl Model {
                 .map(|name| name.trim().to_lowercase())
                 .collect();
             row.retain(|name, _| !names.contains(&name.trim().to_lowercase()));
+            // `profile.dob`: remove the key inside the (decoded) JSON column.
+            for name in names.iter().filter(|n| n.contains('.')) {
+                let mut path = name.split('.');
+                let parent = path.next().unwrap_or_default();
+                let path: Vec<&str> = path.collect();
+                let Some((leaf, dirs)) = path.split_last() else {
+                    continue;
+                };
+                let slot = row
+                    .iter_mut()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(parent))
+                    .map(|(_, v)| v);
+                if let Some(DbValue::Json(json)) = slot {
+                    let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
+                        o.keys()
+                            .find(|k| k.trim().eq_ignore_ascii_case(want))
+                            .cloned()
+                    };
+                    let mut cur = Some(json);
+                    for dir in dirs {
+                        cur = cur.and_then(|v| {
+                            let o = v.as_object_mut()?;
+                            let k = key_of(o, dir)?;
+                            o.get_mut(&k)
+                        });
+                    }
+                    if let Some(o) = cur.and_then(Value::as_object_mut) {
+                        if let Some(k) = key_of(o, leaf) {
+                            o.shift_remove(&k);
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// Whether `col` is hidden from clients (trimmed, case-insensitive).
+    #[must_use]
+    pub fn is_hidden_column(&self, col: &str) -> bool {
+        self.inner
+            .options
+            .hidden
+            .iter()
+            .any(|h| h.trim().eq_ignore_ascii_case(col.trim()))
     }
 
     /// App-side timestamps: `created` also stamps the created-at column.
@@ -771,8 +865,11 @@ impl Model {
         }
         self.check_refs(&prepared, bulk, ctx).await?;
         if op == BulkOp::Insert {
-            self.check_unique(&prepared, bulk).await?;
+            self.check_unique(&prepared, bulk, false).await?;
         } else {
+            if op == BulkOp::Update {
+                self.check_unique(&prepared, bulk, true).await?;
+            }
             self.check_targets(&prepared, op, bulk, &scope).await?;
         }
         let mut plain = Vec::with_capacity(prepared.len());
@@ -830,8 +927,10 @@ impl Model {
     /// to a plain insert when there are none).
     fn conflict_target(&self, rows: &[RowMap]) -> Vec<Vec<String>> {
         let has = |cols: &[String]| {
-            rows.iter()
-                .all(|r| cols.iter().all(|c| r.contains_key(c.as_str())))
+            rows.iter().all(|r| {
+                cols.iter()
+                    .all(|c| r.get(c.as_str()).is_some_and(|v| !v.is_null()))
+            })
         };
         if let Some(u) = self.inner.unique.iter().find(|u| has(u)) {
             return vec![u.clone()];
@@ -846,7 +945,7 @@ impl Model {
     async fn write_one(&self, row: RowMap, op: BulkOp, ctx: &Context) -> Result<Option<RowMap>> {
         let scope = self.scope(ctx)?;
         let (rows, _) = self.prepare(vec![row], op, false, ctx).await?;
-        if op != BulkOp::Insert && (self.version_col().is_some() || !scope.is_empty()) {
+        if self.guarded(op, &scope) {
             let target = self.write_key_columns(op, &rows);
             let row = rows.into_iter().next().unwrap_or_default();
             let Some(key) = self.guarded_write(row, op, &target, &scope).await? else {
@@ -915,6 +1014,17 @@ impl Model {
         self.conceal(&mut rec);
         self.emit(event, row_to_json(&rec));
         Ok(rec)
+    }
+
+    /// Whether the write goes through `update_where` on its key. Update always does: it
+    /// changes the row its primary key names and never inserts or follows another unique
+    /// key. Upsert does when a version or scope has to be matched in the same statement.
+    fn guarded(&self, op: BulkOp, scope: &FilterExpr) -> bool {
+        match op {
+            BulkOp::Insert => false,
+            BulkOp::Update => true,
+            BulkOp::Upsert => self.version_col().is_some() || !scope.is_empty(),
+        }
     }
 
     /// Parse a client-supplied version (`3`, `"3"`, `3.0`).
@@ -1039,22 +1149,23 @@ impl Model {
         ))
     }
 
+    /// Per row: whether it was written (an update of a missing row is not).
     async fn guarded_batch(
         &self,
         rows: Vec<RowMap>,
         op: BulkOp,
         target: &[String],
         scope: &FilterExpr,
-    ) -> Result<u64> {
-        let mut count = 0;
+    ) -> Result<Vec<bool>> {
+        let mut written = Vec::with_capacity(rows.len());
         for (i, row) in rows.into_iter().enumerate() {
-            let written = self
+            let key = self
                 .guarded_write(row, op, target, scope)
                 .await
                 .map_err(|e| prefix_error(&e, &format!("data.{i}: ")))?;
-            count += u64::from(written.is_some());
+            written.push(key.is_some());
         }
-        Ok(count)
+        Ok(written)
     }
 
     async fn write_many(
@@ -1068,8 +1179,9 @@ impl Model {
             self.conceal(r);
         }
         let scope = self.scope(ctx)?;
-        if op != BulkOp::Insert && (self.version_col().is_some() || !scope.is_empty()) {
+        let summary = if self.guarded(op, &scope) {
             let target = self.write_key_columns(op, &rows);
+            // Row-by-row writes share one transaction where the adapter has them.
             let tx = if self.tx.is_some() || rows.is_empty() {
                 None
             } else {
@@ -1079,58 +1191,58 @@ impl Model {
                     Err(error) => return Err(error),
                 }
             };
-            let n = if let Some(tx) = tx {
-                let result = self
-                    .with_tx(&tx)
-                    .guarded_batch(rows, op, &target, &scope)
-                    .await;
-                match result {
-                    Ok(n) => {
-                        tx.commit().await?;
-                        n
-                    }
-                    Err(error) => {
-                        tx.rollback().await?;
-                        return Err(error);
+            let written = match tx {
+                Some(tx) => {
+                    let result = self
+                        .with_tx(&tx)
+                        .guarded_batch(rows, op, &target, &scope)
+                        .await;
+                    match result {
+                        Ok(written) => {
+                            tx.commit().await?;
+                            written
+                        }
+                        Err(error) => {
+                            if let Err(e) = tx.rollback().await {
+                                tracing::warn!("[db-model-router] rollback failed: {e}");
+                            }
+                            return Err(error);
+                        }
                     }
                 }
-            } else {
-                self.guarded_batch(rows, op, &target, &scope).await?
+                None => self.guarded_batch(rows, op, &target, &scope).await?,
             };
-            let summary = WriteSummary {
+            // Events describe what was stored: rows that matched nothing are left out.
+            let mut keep = written.iter();
+            plain.retain(|_| keep.next().copied().unwrap_or(false));
+            let n = plain.len() as u64;
+            WriteSummary {
                 rows: n,
                 message: format!("{n} {} saved", self.table_name()),
                 id: None,
                 record: None,
-            };
-            if let Some(h) = &self.inner.hooks.after_bulk {
-                h(op, summary.clone(), ctx.clone()).await?;
             }
+        } else if op == BulkOp::Insert {
+            self.db
+                .insert_rows(self.table_name(), &rows, &self.inner.unique)
+                .await?
+        } else {
+            self.db
+                .upsert_rows(self.table_name(), &rows, &self.conflict_target(&rows))
+                .await?
+        };
+        // The rows are stored at this point, so the event goes out whatever `after_bulk`
+        // answers. The hook runs outside the write's transaction (it may use the
+        // database); its error reaches the caller but does not undo the write.
+        if !plain.is_empty() {
             self.emit(
                 op_name(op),
                 Value::Array(plain.iter().map(row_to_json).collect()),
             );
-            return Ok(summary);
         }
-        let summary = match op {
-            BulkOp::Insert => {
-                self.db
-                    .insert_rows(self.table_name(), &rows, &self.inner.unique)
-                    .await?
-            }
-            _ => {
-                self.db
-                    .upsert_rows(self.table_name(), &rows, &self.conflict_target(&rows))
-                    .await?
-            }
-        };
         if let Some(h) = &self.inner.hooks.after_bulk {
             h(op, summary.clone(), ctx.clone()).await?;
         }
-        self.emit(
-            op_name(op),
-            Value::Array(plain.iter().map(row_to_json).collect()),
-        );
         Ok(summary)
     }
 
@@ -1158,7 +1270,8 @@ impl Model {
         self.write_many(rows, BulkOp::Insert, ctx).await
     }
 
-    /// Update one row (written via the adapter's upsert). Validates with the PK rule included.
+    /// Update the row its primary key names (never inserts; `None` when there is no such
+    /// row). Validates with the PK rule included.
     ///
     /// # Errors
     /// See [`Model::insert`].
@@ -1220,54 +1333,30 @@ impl Model {
         rules::finish(&errors)?;
         rules::normalize_row(&self.inner.rules, &mut data);
         let pk_val = data.get(self.pk()).cloned().unwrap_or(DbValue::Null);
+        if pk_val.is_null() {
+            return Err(AppError::UnprocessableEntity(
+                "Primary key is required for patch".to_string(),
+            ));
+        }
         self.check_refs(std::slice::from_ref(&data), false, ctx)
             .await?;
         if let Some(vc) = self.version_col() {
             return self.patch_locked(data, pk_val, vc, &scope, ctx).await;
         }
 
+        // Only the supplied columns, in one statement on the primary key: no snapshot to
+        // overwrite a concurrent change with, and a deleted row stays deleted.
         let sd = self.safe_delete();
-        let key = self.pk_filter(pk_val.clone()).and_expr(&scope);
-        if !scope.is_empty() {
-            data.shift_remove(self.pk());
-            self.strip_unknown(&mut data);
-            self.stamp(&mut data, false);
-            self.encrypt(&mut data)?;
-            Self::stringify(&mut data);
-            self.db
-                .update_where(self.table_name(), &data, &key, sd)
-                .await?;
-            let Some(mut rec) = self.get_one(&key, sd).await? else {
-                return Ok(None);
-            };
-            self.decode(&mut rec)?;
-            return self
-                .finish_write(rec, BulkOp::Update, "update", ctx)
-                .await
-                .map(Some);
-        }
-        let Some(mut existing) = self.get_one(&key, sd).await? else {
-            return Ok(None);
-        };
-        self.decode(&mut existing)?;
-        for (k, v) in data {
-            if k.as_str() != self.pk() && self.inner.structure.contains_key(k.as_str()) {
-                existing.insert(k, v);
-            }
-        }
-        self.strip_unknown(&mut existing);
-        self.stamp(&mut existing, false);
-        self.encrypt(&mut existing)?;
-        Self::stringify(&mut existing);
-        existing.insert(CompactString::new(self.pk()), pk_val.clone());
+        let key = self.pk_filter(pk_val).and_expr(&scope);
+        data.shift_remove(self.pk());
+        self.strip_unknown(&mut data);
+        self.stamp(&mut data, false);
+        self.encrypt(&mut data)?;
+        Self::stringify(&mut data);
         self.db
-            .upsert_rows(
-                self.table_name(),
-                &[existing],
-                &[vec![self.pk().to_string()]],
-            )
+            .update_where(self.table_name(), &data, &key, sd)
             .await?;
-        let Some(mut rec) = self.get_one(&self.pk_filter(pk_val), sd).await? else {
+        let Some(mut rec) = self.get_one(&key, sd).await? else {
             return Ok(None);
         };
         self.decode(&mut rec)?;
@@ -1361,12 +1450,14 @@ impl Model {
                 (parsed, filter)
             }
         };
-        // The guard looks at the caller's criteria: a scope alone does not allow
-        // deleting every row in it.
-        if filter.is_empty() && guard.is_none() && !self.inner.options.allow_destructive {
+        // The guard looks at the caller's criteria, before the scope is added: a scope
+        // alone does not allow deleting every row in it, and neither does a criteria
+        // with an always-true OR branch (`[[a], []]`).
+        if filter.is_unbounded() && guard.is_none() && !self.inner.options.allow_destructive {
             return Err(AppError::BadRequest(MASS_DELETE_MESSAGE.to_string()));
         }
-        let mut filter = filter.and_expr(&scope);
+        // Same reading of empty OR-groups as `find`, on every adapter.
+        let mut filter = filter.normalized().and_expr(&scope);
         if let Some(guard) = guard {
             filter = filter.and_expr(guard);
         }
@@ -1417,6 +1508,7 @@ impl Model {
             ctx,
         )
         .await?
+        .normalized()
         .and_expr(&scope);
         let Some(mut rec) = self.get_one(&filter, self.safe_delete()).await? else {
             return Ok(None);
@@ -1460,7 +1552,12 @@ impl Model {
     /// 409 `Duplicate value for unique key (a, b).` Keys with a NULL part never conflict.
     // ponytail: check-then-insert is not atomic; SQL unique constraints still back it up
     // under concurrent inserts, MongoDB/Redis/DynamoDB need their own unique index for that.
-    async fn check_unique(&self, rows: &[RowMap], bulk: bool) -> Result<()> {
+    ///
+    /// `update`: a stored row with the same primary key as the payload row is that row
+    /// itself, not a conflict.
+    async fn check_unique(&self, rows: &[RowMap], bulk: bool, update: bool) -> Result<()> {
+        let pk = self.pk();
+        let pk_of = |r: &RowMap| r.get(pk).filter(|v| !v.is_null()).map(ToString::to_string);
         for key in &self.inner.unique {
             let dup = |i: usize| {
                 let at = if bulk {
@@ -1506,12 +1603,15 @@ impl Model {
                 .db
                 .list(self.table_name(), &filter, &[], None, 0, keys.len() as u64)
                 .await?;
-            if let Some(hit) = found.data.first() {
-                let hit = key_of(hit);
+            for hit in &found.data {
+                let hit_key = key_of(hit);
                 let i = keys
                     .iter()
-                    .find(|(_, k)| Some(k) == hit.as_ref())
+                    .find(|(_, k)| Some(k) == hit_key.as_ref())
                     .map_or(0, |(i, _)| *i);
+                if update && pk_of(hit).is_some() && pk_of(hit) == pk_of(&rows[i]) {
+                    continue;
+                }
                 return Err(dup(i));
             }
         }
@@ -1561,6 +1661,11 @@ impl Model {
     fn apply_scope(&self, row: &mut RowMap, at: &str, partial: bool, ctx: &Context) -> Result<()> {
         let text = |j: &Value| j.as_str().map_or_else(|| j.to_string(), str::to_string);
         for (c, v) in self.scoped(ctx) {
+            // The primary key says which row is meant; a scope on it stays a predicate
+            // (`pk = requested AND pk = scope`), it does not redirect the write.
+            if c == self.pk() {
+                continue;
+            }
             let Value::Array(list) = v else {
                 row.insert(CompactString::new(c), DbValue::from(v.clone()));
                 continue;
@@ -1696,7 +1801,7 @@ impl Model {
                 DbValue::Json(Value::Array(ids)),
             ))
             .with_count(false);
-            let found: Vec<String> = Box::pin(rel.model.find(q, ctx))
+            let found: Vec<String> = Box::pin(self.related(&rel.model).find(q, ctx))
                 .await?
                 .data
                 .iter()
@@ -1744,10 +1849,11 @@ impl Model {
                     Operator::In,
                     DbValue::Json(Value::Array(ids)),
                 );
+                let related = self.related(&rel.model);
                 let related = if self.reveal_hidden {
-                    rel.model.clone()
+                    related
                 } else {
-                    rel.model.public_view()
+                    related.public_view()
                 };
                 Box::pin(related.find(Query::filter(f).with_count(false), ctx))
                     .await?
@@ -1801,6 +1907,7 @@ impl Model {
         let f = self.coerce_filter(q.effective_filter(&self.inner.options.search_columns));
         Ok(hooks::run(self.inner.hooks.before_find.as_ref(), f, ctx)
             .await?
+            .normalized()
             .and_expr(&scope))
     }
 
@@ -1964,7 +2071,8 @@ impl Model {
     /// Whether `col` is declared encrypted (or is a JSON parent containing encrypted fields).
     #[must_use]
     pub fn is_encrypted_column(&self, col: &str) -> bool {
-        let col = col.trim();
+        // `profile.dob` is judged by its parent column `profile`.
+        let col = col.split('.').next().unwrap_or(col).trim();
         self.inner
             .enc_meta
             .columns
@@ -2019,6 +2127,7 @@ impl Model {
         let initial_filter = FilterExpr::empty();
         let mut filter = hooks::run(self.inner.hooks.before_find.as_ref(), initial_filter, ctx)
             .await?
+            .normalized()
             .and_expr(&scope);
         if let Some(extra) = extra_filter {
             filter = filter.and_expr(extra);
@@ -2047,6 +2156,12 @@ impl Model {
         }
         Ok(values)
     }
+}
+
+fn undeclared(table: &str, what: &str, col: &str) -> AppError {
+    AppError::Validation(format!(
+        "{what} column \"{col}\" is not declared in model structure for table \"{table}\""
+    ))
 }
 
 fn op_name(op: BulkOp) -> &'static str {
