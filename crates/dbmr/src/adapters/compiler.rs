@@ -381,23 +381,23 @@ pub fn compile_distinct(
     let mut where_comp = compile_where_typed(dialect, filter, safe_delete, 0, types);
 
     if let Some(s) = search.filter(|s| !s.is_empty()) {
-        let escaped = s.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        let mut escaped = s.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        if dialect == SqlDialect::Mssql {
+            escaped = escaped.replace('[', "![");
+        }
         let (lhs, op, term) = match dialect {
             SqlDialect::Postgres => (format!("CAST({col} AS TEXT)"), "ILIKE", escaped),
             SqlDialect::Oracle => (format!("UPPER({col})"), "LIKE", escaped.to_uppercase()),
             _ => (col.clone(), "LIKE", escaped),
         };
-        let ph = format_placeholder(dialect, where_comp.params.len());
         where_comp.params.push(DbValue::Text(format!("%{term}%")));
-        let sep = if where_comp.clause.is_empty() {
-            " WHERE "
-        } else {
-            " AND "
+        let ph = format_placeholder(dialect, where_comp.params.len());
+        let pred = format!("{lhs} {op} {ph} ESCAPE '!'");
+        // AND against the whole filter, not just its last OR-group.
+        where_comp.clause = match where_comp.clause.strip_prefix(" WHERE ") {
+            Some(existing) => format!(" WHERE ({existing}) AND {pred}"),
+            None => format!(" WHERE {pred}"),
         };
-        let _ = std::fmt::Write::write_fmt(
-            &mut where_comp.clause,
-            format_args!("{sep}{lhs} {op} {ph} ESCAPE '!'"),
-        );
     }
 
     let sql = match dialect {
@@ -574,6 +574,39 @@ pub async fn merge_existing(
 mod tests {
     use super::*;
     use crate::core::filter::condition;
+
+    #[test]
+    fn distinct_search_binds_the_next_placeholder_and_covers_every_or_group() {
+        let search = |dialect, filter: &FilterExpr| {
+            compile_distinct(
+                dialect,
+                "t",
+                "name",
+                filter,
+                Some("del"),
+                Some("a_b"),
+                20,
+                None,
+            )
+        };
+        // No filter parameters: the search term is the first bind, not `$0` / `@P0`.
+        let (sql, params) = search(SqlDialect::Postgres, &FilterExpr::empty());
+        assert!(sql.contains("ILIKE $1 ESCAPE '!'"), "{sql}");
+        assert_eq!(params, [DbValue::Text("%a!_b%".into())]);
+        let (sql, _) = search(SqlDialect::Mssql, &FilterExpr::empty());
+        assert!(sql.contains("LIKE @P1 ESCAPE '!'"), "{sql}");
+
+        // Two OR groups with one parameter each: the term is the third bind and is
+        // ANDed against both groups.
+        let filter = FilterExpr::eq("tenant", "a").or(FilterExpr::eq("tenant", "b"));
+        let (sql, params) = search(SqlDialect::Postgres, &filter);
+        assert_eq!(params.len(), 3);
+        assert!(
+            sql.contains(") OR (") && sql.contains(")) AND CAST("),
+            "{sql}"
+        );
+        assert!(sql.contains("ILIKE $3 ESCAPE '!'"), "{sql}");
+    }
 
     #[cfg(any(feature = "redis", feature = "dynamodb"))]
     #[test]

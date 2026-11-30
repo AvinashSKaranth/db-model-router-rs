@@ -185,13 +185,17 @@ fn model_meta_excludes_managed_columns_and_sorts_tables() {
     let metas = schema_to_model_meta(&s);
     assert_eq!(metas[0].table, "orgs");
     assert_eq!(metas[0].primary_key, "org_id");
-    assert_eq!(metas[0].structure.keys().collect::<Vec<_>>(), ["name"]);
+    // The pk keeps its rule (item routes read its type from it).
+    assert_eq!(
+        metas[0].structure.keys().collect::<Vec<_>>(),
+        ["org_id", "name"]
+    );
 
     let posts = &metas[1];
-    // pk, timestamps, softDelete and auto_increment columns are not part of the structure.
+    // timestamps, softDelete and non-pk auto_increment columns are not part of the structure.
     assert_eq!(
         posts.structure.keys().collect::<Vec<_>>(),
-        ["org_id", "title"]
+        ["id", "org_id", "title"]
     );
     assert_eq!(posts.option.safe_delete.as_deref(), Some("deleted"));
     assert_eq!(posts.option.created_at.as_deref(), Some("created"));

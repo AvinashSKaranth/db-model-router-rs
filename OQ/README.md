@@ -45,7 +45,7 @@ docker compose up -d --wait
 cargo test --workspace --all-features -- --ignored --test-threads=1
 
 # OQ-D performance (PostgreSQL)
-DATABASE_URL=postgres://postgres:password@127.0.0.1:5432/test_db cargo run -p dbmr-bench --release
+DBMR_BENCH_DATABASE_URL=postgres://postgres:password@127.0.0.1:5432/test_db cargo run -p dbmr-bench --release
 
 # OQ-E: harness self-test, then an agent run
 PYTHONUTF8=1 python OQ/oq-e/run_oq_e.py --reference

@@ -22,7 +22,13 @@ pub struct TableDef {
     pub columns: IndexMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unique: Option<Vec<Vec<String>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Same spelling as the schema file, so serde output parses back with `parse_schema`.
+    #[serde(
+        default,
+        rename = "softDelete",
+        alias = "soft_delete",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub soft_delete: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_columns: Option<Vec<String>>,

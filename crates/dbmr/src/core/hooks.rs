@@ -18,7 +18,10 @@
 //! Order on single writes: `before_save` → `before_create|before_update|before_upsert`
 //! → strip/validate/encrypt → adapter → decrypt → `after_save` →
 //! `after_create|after_update|after_upsert`. Bulk writes run before-hooks per row and
-//! `after_bulk` once with the adapter summary. Returning `Err` aborts the operation.
+//! `after_bulk` once with the adapter summary. Returning `Err` aborts the operation,
+//! except from `after_bulk`: it runs after the rows are stored (outside the write's
+//! transaction, so it may use the database), and its error reaches the caller without
+//! undoing the write.
 
 use crate::core::error::Result;
 use crate::core::filter::FilterExpr;

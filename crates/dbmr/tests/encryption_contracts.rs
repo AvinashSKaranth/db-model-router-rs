@@ -123,10 +123,14 @@ fn decrypt_reports_each_envelope_failure() {
 }
 
 #[test]
-fn serialize_value_skips_null_and_envelopes_and_normalises_booleans() {
+fn serialize_value_skips_null_encrypts_envelopes_and_normalises_booleans() {
     let env = encrypt("x", &sha("k"), 1).unwrap();
     assert_eq!(serialize_value(&DbValue::Null, "string"), None);
-    assert_eq!(serialize_value(&DbValue::Text(env), "string"), None);
+    // Write input is plaintext even when it looks like an envelope.
+    assert_eq!(
+        serialize_value(&DbValue::Text(env.clone()), "string"),
+        Some(env)
+    );
     assert_eq!(
         serialize_value(&DbValue::Bool(true), "boolean").as_deref(),
         Some("true")
@@ -243,10 +247,14 @@ fn encrypt_row_handles_text_json_and_skips_missing_or_non_object_parents() {
     assert!(is_encrypted(p["dob"].as_str().unwrap()));
     assert_eq!(p["x"], 1);
 
-    // Encrypting twice is a no-op for already enveloped values.
-    let before = r.clone();
-    m.encrypt_row(&cfg, &mut r).unwrap();
-    assert_eq!(r, before);
+    // An envelope-shaped value is plaintext like any other: it is encrypted again and
+    // comes back unchanged, so a forged envelope can never be stored as it is.
+    let forged = "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut f = row([("ssn", forged.into())]);
+    m.encrypt_row(&cfg, &mut f).unwrap();
+    assert_ne!(f["ssn"].as_str().unwrap(), forged);
+    m.decrypt_row(&cfg, &mut f).unwrap();
+    assert_eq!(f["ssn"].as_str().unwrap(), forged);
 
     m.decrypt_row(&cfg, &mut r).unwrap();
     assert_eq!(r["score"], DbValue::Float(2.5));

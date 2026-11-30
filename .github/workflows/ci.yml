@@ -45,7 +45,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
-      - run: cargo check --workspace --all-targets
+      # --locked: the committed lockfile itself must build on the declared minimum.
+      - run: cargo check --workspace --all-targets --all-features --locked
 
   security:
     name: Security (lints, deny, audit, secrets) — OQ-C evidence

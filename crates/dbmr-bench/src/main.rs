@@ -162,6 +162,9 @@ fn make_item(counter: usize, tag: &str) -> RowMap {
     row
 }
 
+/// Scratch schema holding the benchmark tables.
+const BENCH_SCHEMA: &str = "dbmr_bench";
+
 async fn apply_schema(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     sqlx::query("DROP TABLE IF EXISTS bench_audit CASCADE;")
         .execute(pool)
@@ -289,12 +292,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let content = fs::read_to_string(&path)?;
         serde_json::from_str::<BenchmarkReport>(&content)?
     } else {
-        let pg_url = std::env::var("DATABASE_URL")
+        // A dedicated variable: the benchmark drops and recreates its tables, so it must
+        // never pick up an application's DATABASE_URL by accident.
+        let pg_url = std::env::var("DBMR_BENCH_DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres:password@127.0.0.1:5432/test_db".to_string());
 
-        println!("Connecting to PostgreSQL: {pg_url}...");
+        // Host and database from the parsed options: the URL (userinfo or query string)
+        // carries the password and is never printed.
+        let opts: sqlx::postgres::PgConnectOptions = pg_url.parse()?;
+        println!(
+            "Connecting to PostgreSQL: {}/{} (schema {BENCH_SCHEMA})...",
+            opts.get_host(),
+            opts.get_database().unwrap_or("")
+        );
+        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {BENCH_SCHEMA}"))
+            .execute(
+                &PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&pg_url)
+                    .await?,
+            )
+            .await?;
+        // Every pooled connection works inside the scratch schema, so the fixed table
+        // names cannot collide with (or drop) tables in `public`.
         let pool = PgPoolOptions::new()
             .max_connections(10)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query(&format!("SET search_path TO {BENCH_SCHEMA}"))
+                        .execute(conn)
+                        .await
+                        .map(|_| ())
+                })
+            })
             .connect(&pg_url)
             .await?;
 

@@ -31,6 +31,7 @@ struct State {
     queued: Mutex<VecDeque<Vec<RowMap>>>,
     filters: Mutex<Vec<FilterExpr>>,
     update_filters: Mutex<Vec<FilterExpr>>,
+    sets: Mutex<Vec<RowMap>>,
     sorts: Mutex<Vec<Vec<SortKey>>>,
     writes: Mutex<Vec<Write>>,
     summary: Mutex<Option<WriteSummary>>,
@@ -192,11 +193,12 @@ impl DatabaseAdapter for Fake {
     async fn update_where(
         &self,
         _t: &str,
-        _set: &RowMap,
+        set: &RowMap,
         filter: &FilterExpr,
         safe_delete: Option<&str>,
     ) -> Result<u64> {
         self.push_log(format!("update_where sd={safe_delete:?}"));
+        self.0.sets.lock().unwrap().push(set.clone());
         self.0.filters.lock().unwrap().push(filter.clone());
         self.0.update_filters.lock().unwrap().push(filter.clone());
         Ok(1)
@@ -635,7 +637,11 @@ async fn after_bulk_receives_operation_and_summary_and_can_abort() {
         .unwrap();
     let rows = vec![row([("name", "a".into())]), row([("name", "b".into())])];
     assert_eq!(m.insert_many(rows.clone(), &ctx()).await.unwrap().rows, 2);
-    m.update_many(rows.clone(), &ctx()).await.unwrap();
+    let updates = vec![
+        row([("id", 1i64.into()), ("name", "a".into())]),
+        row([("id", 2i64.into()), ("name", "b".into())]),
+    ];
+    m.update_many(updates, &ctx()).await.unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
         [(BulkOp::Insert, 2), (BulkOp::Update, 2)]
@@ -669,13 +675,8 @@ async fn adapter_errors_propagate_from_writes() {
 }
 
 #[tokio::test]
-async fn patch_merges_into_existing_row_and_returns_none_if_it_vanishes() {
+async fn patch_writes_only_supplied_columns_and_returns_none_if_the_row_is_gone() {
     let fake = Fake::default();
-    fake.queue(vec![row([
-        ("id", 1i64.into()),
-        ("name", "old".into()),
-        ("qty", 1i64.into()),
-    ])]);
     fake.queue(vec![]);
     let m = Model::builder(fake.db(), "t")
         .columns([
@@ -697,16 +698,20 @@ async fn patch_merges_into_existing_row_and_returns_none_if_it_vanishes() {
         .await
         .unwrap();
     assert!(out.is_none());
-    let (written, unique) = fake.last_write();
+    // One UPDATE on the primary key with just the supplied, known columns: no
+    // read-merge-upsert of the whole row.
     assert_eq!(
-        written[0],
-        row([
-            ("id", 1i64.into()),
-            ("name", "old".into()),
-            ("qty", 2i64.into())
-        ])
+        fake.log(),
+        [
+            "update_where sd=None",
+            "get sd=None limit=Some(1) count=false"
+        ]
     );
-    assert_eq!(unique, [vec!["id".to_string()]]);
+    assert_eq!(
+        fake.0.update_filters.lock().unwrap()[0],
+        FilterExpr::eq("id", 1i64)
+    );
+    assert_eq!(fake.0.sets.lock().unwrap()[0], row([("qty", 2i64.into())]));
 }
 
 // ------------------------------------------------------------------ remove
@@ -972,6 +977,82 @@ fn events_without_a_tokio_runtime_are_dropped_not_fatal() {
 }
 
 #[tokio::test]
+async fn an_ended_savepoint_handle_stays_ended_when_its_name_is_reused() {
+    let fake = Fake::default();
+    let tx = Transaction::begin(&fake).await.unwrap();
+    let first = tx.savepoint().await.unwrap();
+    let second = tx.savepoint().await.unwrap();
+    first.commit().await.unwrap();
+    // New savepoints take the names sp_1 and sp_2 again.
+    let _c = tx.savepoint().await.unwrap();
+    let fourth = tx.savepoint().await.unwrap();
+    assert!(second.rollback().await.is_err(), "ended with the first");
+    assert!(b_is_not_in(&fake.log()));
+    fourth.commit().await.unwrap();
+
+    // Two savepoints requested at once get different names.
+    let (left, right) = tokio::join!(tx.savepoint(), tx.savepoint());
+    let (left, right) = (left.unwrap(), right.unwrap());
+    right.commit().await.unwrap();
+    left.commit().await.unwrap();
+    let log = fake.log();
+    assert!(log.ends_with(&[
+        "SAVEPOINT sp_2".to_string(),
+        "SAVEPOINT sp_3".to_string(),
+        "RELEASE SAVEPOINT sp_3".to_string(),
+        "RELEASE SAVEPOINT sp_2".to_string(),
+    ]));
+}
+
+/// No `ROLLBACK TO` reached the database.
+fn b_is_not_in(log: &[String]) -> bool {
+    !log.iter().any(|l| l.starts_with("ROLLBACK TO"))
+}
+
+#[tokio::test]
+async fn sibling_savepoints_get_distinct_names_and_end_in_stack_order() {
+    let fake = Fake::default();
+    fake.set_summary(summary_with(Some(row([("id", 1i64.into())])), None));
+    let sink = Arc::new(Sink::default());
+    let m = Model::builder(fake.db(), "t")
+        .column("id", "integer")
+        .events(sink.clone())
+        .build()
+        .unwrap();
+    let tx = Transaction::begin(&fake).await.unwrap();
+    let mt = m.with_tx(&tx);
+
+    // Two savepoints taken from the same handle while both are open.
+    let first = tx.savepoint().await.unwrap();
+    mt.insert(row([]), &ctx()).await.unwrap();
+    let second = tx.savepoint().await.unwrap();
+    mt.insert(row([]), &ctx()).await.unwrap();
+
+    // Rolling back the outer one undoes both in the database, drops both events and
+    // ends the inner one: its handle can no longer release or roll back anything.
+    first.rollback().await.unwrap();
+    let err = second.commit().await.unwrap_err();
+    assert_eq!(err.message(), "Savepoint sp_2 is no longer active.");
+    tx.commit().await.unwrap();
+    settle().await;
+    assert!(sink.ops().is_empty());
+
+    let sql: Vec<String> = fake
+        .log()
+        .into_iter()
+        .filter(|l| l.contains("SAVEPOINT"))
+        .collect();
+    assert_eq!(
+        sql,
+        [
+            "SAVEPOINT sp_1",
+            "SAVEPOINT sp_2",
+            "ROLLBACK TO SAVEPOINT sp_1"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn transaction_buffers_events_across_savepoints_until_commit() {
     let fake = Fake::default();
     fake.set_summary(summary_with(Some(row([("id", 1i64.into())])), None));
@@ -992,6 +1073,8 @@ async fn transaction_buffers_events_across_savepoints_until_commit() {
 
     let sp = tx.savepoint().await.unwrap();
     let nested = sp.savepoint().await.unwrap();
+    // Update is an UPDATE on the primary key followed by a re-read of that row.
+    fake.set_rows(vec![row([("id", 1i64.into())])]);
     mt.update(row([("id", 1i64.into())]), &ctx()).await.unwrap();
     nested.commit().await.unwrap();
     sp.commit().await.unwrap();

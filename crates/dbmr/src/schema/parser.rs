@@ -38,7 +38,10 @@ pub fn parse_schema(input: &str) -> Result<Schema, SchemaValidationError> {
 
             let unique = if let Some(u_val) = table_val.get("unique") {
                 if let Some(u_arr) = u_val.as_array() {
-                    if u_arr.first().is_some_and(serde_json::Value::is_array) {
+                    if u_arr.is_empty() {
+                        // `"unique": []` declares no unique keys (not one empty key).
+                        Some(Vec::new())
+                    } else if u_arr.first().is_some_and(serde_json::Value::is_array) {
                         Some(
                             u_arr
                                 .iter()
@@ -81,12 +84,16 @@ pub fn parse_schema(input: &str) -> Result<Schema, SchemaValidationError> {
                     .collect()
             });
 
-            let search_columns = table_val["search_columns"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            });
+            // Empty is the same as absent (the printer leaves both out).
+            let search_columns = table_val["search_columns"]
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                });
 
             let timestamps = if let Some(ts_val) = table_val.get("timestamps") {
                 Some(TimestampsDef {
