@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-11-30
+
 ### Changed (breaking)
 - `Model::update` / `update_many` (and `PUT /{id}`, bulk `PUT /`) change the row their primary
   key names with one `UPDATE ... WHERE pk = ?`. They no longer go through the adapter upsert:

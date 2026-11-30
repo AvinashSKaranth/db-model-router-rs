@@ -24,7 +24,7 @@ Add `dbmr` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dbmr = "0.0.3"        # features: sqlite (default), postgres, mysql, etc.
+dbmr = "0.0.4"        # features: sqlite (default), postgres, mysql, etc.
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
