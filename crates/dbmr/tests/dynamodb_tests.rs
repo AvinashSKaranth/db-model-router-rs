@@ -374,7 +374,10 @@ async fn test_dynamodb_cov_filter_operators() {
         q(cond("age", In, Json(json!([10, 40])))).await,
         v(&["p3", "p4"])
     );
-    assert!(q(cond("age", In, Int(10))).await.is_empty());
+    assert_eq!(
+        q(cond("age", In, Int(10))).await,
+        [] as [std::string::String; 0]
+    );
     assert_eq!(
         q(cond("age", NotIn, Json(json!([10, 40])))).await,
         v(&["p1", "p2"])
@@ -449,7 +452,10 @@ async fn test_dynamodb_cov_sort_paging_upsert_soft_delete() {
     assert_eq!(col(&page.data, "age"), vec![DbValue::Int(10)]);
     let past = a.list(t, &all, &[], None, 5, 3).await.unwrap();
     assert_eq!(past.count, 4);
-    assert!(past.data.is_empty());
+    assert_eq!(
+        past.data,
+        [] as [indexmap::map::IndexMap<compact_str::CompactString, dbmr::DbValue>; 0]
+    );
     let opts = GetOptions {
         count: true,
         limit: Some(1),

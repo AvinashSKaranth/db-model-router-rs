@@ -462,8 +462,11 @@ fn normalize_sort_accepts_strings_arrays_and_json_strings() {
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0].direction, SortDirection::Asc);
     assert_eq!(keys[1].column.as_str(), "b");
-    assert!(normalize_sort(&json!(5)).is_empty());
-    assert!(normalize_sort(&json!(" , ")).is_empty());
+    assert_eq!(normalize_sort(&json!(5)), [] as [dbmr::core::SortKey; 0]);
+    assert_eq!(
+        normalize_sort(&json!(" , ")),
+        [] as [dbmr::core::SortKey; 0]
+    );
 }
 
 #[test]

@@ -296,8 +296,8 @@ async fn test_redis_cov_filter_operators() {
     assert_eq!(q(cond("age", Lte, Float(20.0))).await, vec![2, 4]);
     // Text compares lexicographically; mismatched types never match.
     assert_eq!(q(cond("name", Gt, Text("a".into()))).await, vec![2, 4]);
-    assert!(q(cond("name", Gt, Int(1))).await.is_empty());
-    assert!(q(cond("age", Lt, Text("z".into()))).await.is_empty());
+    assert_eq!(q(cond("name", Gt, Int(1))).await, [] as [i128; 0]);
+    assert_eq!(q(cond("age", Lt, Text("z".into()))).await, [] as [i128; 0]);
 
     // LIKE is a case-insensitive substring; non-text never matches LIKE, always NOT LIKE.
     assert_eq!(
@@ -308,7 +308,10 @@ async fn test_redis_cov_filter_operators() {
         q(cond("name", NotLike, Text("%o%".into()))).await,
         vec![1, 4]
     );
-    assert!(q(cond("age", Like, Text("%3%".into()))).await.is_empty());
+    assert_eq!(
+        q(cond("age", Like, Text("%3%".into()))).await,
+        [] as [i128; 0]
+    );
     assert_eq!(
         q(cond("age", NotLike, Text("%3%".into()))).await,
         vec![1, 2, 3, 4]
@@ -320,8 +323,11 @@ async fn test_redis_cov_filter_operators() {
         vec![2, 4]
     );
     assert_eq!(q(cond("age", In, Json(json!([10, 40])))).await, vec![3, 4]);
-    assert!(q(cond("age", In, Json(json!([true])))).await.is_empty());
-    assert!(q(cond("age", In, Int(10))).await.is_empty());
+    assert_eq!(
+        q(cond("age", In, Json(json!([true])))).await,
+        [] as [i128; 0]
+    );
+    assert_eq!(q(cond("age", In, Int(10))).await, [] as [i128; 0]);
     assert_eq!(
         q(cond("age", NotIn, Json(json!([10, 40])))).await,
         vec![1, 2]
@@ -334,7 +340,7 @@ async fn test_redis_cov_filter_operators() {
         q(cond("missing", IsNull, DbValue::Null)).await,
         vec![1, 2, 3, 4]
     );
-    assert!(q(cond("missing", Eq, Int(1))).await.is_empty());
+    assert_eq!(q(cond("missing", Eq, Int(1))).await, [] as [i128; 0]);
 
     // OR of AND-groups.
     let f = FilterExpr {

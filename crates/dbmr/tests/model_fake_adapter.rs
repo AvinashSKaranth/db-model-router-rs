@@ -973,7 +973,7 @@ fn events_without_a_tokio_runtime_are_dropped_not_fatal() {
         .unwrap();
     let rec = futures::executor::block_on(m.insert(row([]), &ctx())).unwrap();
     assert!(rec.is_some());
-    assert!(sink.ops().is_empty());
+    assert_eq!(sink.ops(), [] as [std::string::String; 0]);
 }
 
 #[tokio::test]
@@ -1035,7 +1035,7 @@ async fn sibling_savepoints_get_distinct_names_and_end_in_stack_order() {
     assert_eq!(err.message(), "Savepoint sp_2 is no longer active.");
     tx.commit().await.unwrap();
     settle().await;
-    assert!(sink.ops().is_empty());
+    assert_eq!(sink.ops(), [] as [std::string::String; 0]);
 
     let sql: Vec<String> = fake
         .log()
@@ -1127,7 +1127,7 @@ async fn failed_commit_discards_buffered_events_and_rollback_reaches_adapter() {
     let err = tx.commit().await.unwrap_err();
     assert_eq!(err.message(), "commit failed");
     settle().await;
-    assert!(sink.ops().is_empty());
+    assert_eq!(sink.ops(), [] as [std::string::String; 0]);
 
     fake.fail_on("query");
     let tx = Transaction::begin(&fake).await.unwrap();

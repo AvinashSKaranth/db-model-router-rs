@@ -125,7 +125,7 @@ async fn invalid_filter_is_422_on_list_and_item_query() {
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {text}");
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["type"], "danger");
-        assert!(!v["message"].as_str().unwrap().is_empty());
+        assert_ne!(v["message"].as_str().unwrap(), "");
     }
 }
 

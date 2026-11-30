@@ -236,8 +236,8 @@ fn model_meta_skips_required_auto_increment_and_defaults_missing_parts() {
     assert!(!print_schema(&s).contains("\"unique\""));
     let m = &schema_to_model_meta(&s)[0];
     assert_eq!(m.structure.keys().collect::<Vec<_>>(), ["name"]);
-    assert!(m.unique.is_empty());
-    assert!(m.option.search_columns.is_empty());
+    assert_eq!(m.unique, [] as [std::vec::Vec<std::string::String>; 0]);
+    assert_eq!(m.option.search_columns, [] as [std::string::String; 0]);
     assert!(m.option.created_at.is_none() && m.option.modified_at.is_none());
 }
 
@@ -285,7 +285,7 @@ fn serde_defaults_fill_missing_fields() {
     }))
     .unwrap();
     assert_eq!(s.tables["t"].pk, "id");
-    assert!(s.relationships.is_empty());
+    assert_eq!(s.relationships, [] as [dbmr::schema::RelationshipDef; 0]);
     let o = s.options.unwrap();
     assert_eq!(o.session, "memory");
     assert!(o.rate_limiting && o.helmet && o.logger && o.saas_structure);
