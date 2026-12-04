@@ -40,14 +40,13 @@ jobs:
       - run: cargo run -p xtask -- traceability-check
 
   msrv:
-    name: MSRV (1.85)
+    name: MSRV (1.94)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@1.94.0
       # --locked: the committed lockfile itself must build on the declared minimum.
-      # Every feature but `mongodb`: its advisory-free driver releases need Rust 1.88.
-      - run: cargo check --workspace --all-targets --locked --features dbmr/postgres,dbmr/mysql,dbmr/mssql,dbmr/oracle,dbmr/redis,dbmr/dynamodb,dbmr/kafka,dbmr/testing
+      - run: cargo check --workspace --all-targets --all-features --locked
 
   security:
     name: Security (lints, deny, audit, secrets) — OQ-C evidence
@@ -61,9 +60,8 @@ jobs:
           python-version: '3.11'
       - run: python scripts/ci_lints.py
       - uses: EmbarkStudios/cargo-deny-action@v2
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

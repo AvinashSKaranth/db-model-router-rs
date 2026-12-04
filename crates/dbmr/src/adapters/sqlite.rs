@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use sqlx::sqlite::{
     SqliteArguments, SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
-use sqlx::{Column, Row, Sqlite, TypeInfo, ValueRef};
+use sqlx::{AssertSqlSafe, Column, Row, Sqlite, TypeInfo, ValueRef};
 use std::fmt::Write;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -98,7 +98,7 @@ impl SqliteAdapter {
     }
 
     async fn fetch_all(&self, sql: &str, params: &[DbValue]) -> Result<Vec<SqliteRow>> {
-        let q = bind_all(sqlx::query(sql), params);
+        let q = bind_all(sqlx::query(AssertSqlSafe(sql)), params);
         let res = match &self.conn {
             Conn::Pool(p) => q.fetch_all(p).await,
             Conn::Tx(t) => {
@@ -111,7 +111,7 @@ impl SqliteAdapter {
     }
 
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64> {
-        let q = bind_all(sqlx::query(sql), params);
+        let q = bind_all(sqlx::query(AssertSqlSafe(sql)), params);
         let res = match &self.conn {
             Conn::Pool(p) => q.execute(p).await,
             Conn::Tx(t) => {
@@ -446,9 +446,9 @@ impl TransactionAdapter for SqliteAdapter {
 }
 
 fn bind_all<'a>(
-    mut q: sqlx::query::Query<'a, Sqlite, SqliteArguments<'a>>,
-    params: &'a [DbValue],
-) -> sqlx::query::Query<'a, Sqlite, SqliteArguments<'a>> {
+    mut q: sqlx::query::Query<'a, Sqlite, SqliteArguments>,
+    params: &[DbValue],
+) -> sqlx::query::Query<'a, Sqlite, SqliteArguments> {
     for v in params {
         q = match v {
             DbValue::Null => q.bind(None::<String>),

@@ -146,7 +146,7 @@ fn make_item(counter: usize, tag: &str) -> RowMap {
     );
     row.insert(
         CompactString::new("active"),
-        DbValue::Bool(counter % 2 == 0),
+        DbValue::Bool(counter.is_multiple_of(2)),
     );
     let color = match counter % 3 {
         0 => "red",
@@ -239,7 +239,8 @@ async fn reset_and_seed(pool: &sqlx::PgPool) -> Result<Vec<i64>, Box<dyn std::er
         }
         sql.push_str(&clauses.join(", "));
 
-        let mut query = sqlx::query(&sql);
+        // Only generated placeholders are interpolated. The seed values are bound below.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for i in start..end {
             let sku = format!("SEED-{i:06}");
             let name = format!("Seed Item {i}");
@@ -305,24 +306,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             opts.get_host(),
             opts.get_database().unwrap_or("")
         );
-        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {BENCH_SCHEMA}"))
-            .execute(
-                &PgPoolOptions::new()
-                    .max_connections(1)
-                    .connect(&pg_url)
-                    .await?,
-            )
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA IF NOT EXISTS {BENCH_SCHEMA}"
+        )))
+        .execute(
+            &PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&pg_url)
+                .await?,
+        )
+        .await?;
         // Every pooled connection works inside the scratch schema, so the fixed table
         // names cannot collide with (or drop) tables in `public`.
         let pool = PgPoolOptions::new()
             .max_connections(10)
             .after_connect(|conn, _| {
                 Box::pin(async move {
-                    sqlx::query(&format!("SET search_path TO {BENCH_SCHEMA}"))
-                        .execute(conn)
-                        .await
-                        .map(|_| ())
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "SET search_path TO {BENCH_SCHEMA}"
+                    )))
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
                 })
             })
             .connect(&pg_url)

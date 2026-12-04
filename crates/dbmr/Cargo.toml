@@ -20,9 +20,9 @@ no-default-features = true
 
 [features]
 default = ["sqlite"]
-sqlite = ["dep:sqlx", "sqlx/sqlite"]
+sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:libsqlite3-sys"]
 postgres = ["dep:sqlx", "sqlx/postgres"]
-mysql = ["dep:sqlx", "sqlx/mysql"]
+mysql = ["dep:sqlx", "sqlx/mysql-rsa", "dep:rsa"]
 mariadb = ["mysql"]
 cockroachdb = ["postgres"]
 mssql = ["dep:tiberius", "dep:tokio-util"]
@@ -68,6 +68,9 @@ bytes.workspace = true
 
 # Database drivers (optional, behind features)
 sqlx = { workspace = true, optional = true }
+# Enforce patched versions when downstream users resolve their own lockfile.
+libsqlite3-sys = { version = ">=0.39.0", default-features = false, optional = true }
+rsa = { version = "0.10.0", default-features = false, optional = true }
 redis = { workspace = true, optional = true }
 mongodb = { workspace = true, optional = true }
 tiberius = { workspace = true, optional = true, features = ["tds73"] }

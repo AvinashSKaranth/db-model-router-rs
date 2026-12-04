@@ -20,11 +20,11 @@ High-performance async Rust rewrite of the Node.js `db-model-router` with comple
 
 ## Adding to Your Project
 
-Add `dbmr` to your `Cargo.toml`:
+With Rust 1.94 or later, add `dbmr` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-dbmr = "0.0.4"        # features: sqlite (default), postgres, mysql, etc.
+dbmr = "0.0.5"        # features: sqlite (default), postgres, mysql, etc.
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"

@@ -368,15 +368,19 @@ async fn cov_sqlite_file_db_transactions_and_errors() {
     assert!(tx.clone().as_adapter().escape_id("x").starts_with('"'));
     assert_eq!(a.count(t, &FilterExpr::empty(), None).await.unwrap(), 3);
 
-    // Commit/rollback fail once the transaction was ended behind the adapter's back.
+    // Commit fails after a raw rollback.
     let tx = a.begin_tx().await.unwrap();
     tx.query("ROLLBACK", &[]).await.unwrap();
     let e = err(tx.commit().await);
     assert!(e.starts_with("SQLite transaction commit error"), "{e}");
+
+    // SQLx 0.9 treats rollback as a no-op when SQLite has already rolled back.
     let tx = a.begin_tx().await.unwrap();
+    tx.insert_rows(t, &[mk("rolled_back")], &[]).await.unwrap();
     tx.query("ROLLBACK", &[]).await.unwrap();
-    let e = err(tx.rollback().await);
-    assert!(e.starts_with("SQLite transaction rollback error"), "{e}");
+    tx.rollback().await.unwrap();
+    assert!(!tx.is_connected().await);
+    assert_eq!(a.count(t, &FilterExpr::empty(), None).await.unwrap(), 3);
 
     let e = err(a
         .remove_rows("cov_missing", &FilterExpr::empty(), None)

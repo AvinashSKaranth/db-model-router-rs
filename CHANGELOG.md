@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-04
+
+### Security
+
+- Upgrade to SQLx 0.9.1 and require patched `libsqlite3-sys` and `rsa` versions in
+  downstream builds. This fixes RUSTSEC-2026-0459 (bundled SQLite) and RUSTSEC-2023-0071
+  (MySQL authentication dependency). MySQL and MariaDB retain RSA password exchange.
+- Upgrade the workspace lockfile to `pin-project-lite` 0.2.19 to replace a yanked release.
+
+### Changed
+
+- Minimum supported Rust is 1.94. CI checks all adapter features on that version.
+- Align direct SQLx dependencies with SQLx 0.9 when passing a SQLx pool to a dbmr adapter.
+- SQLite adapter rollback succeeds if SQLite already rolled back the underlying transaction.
+
 ## [0.0.4] - 2026-11-30
 
 ### Changed (breaking)

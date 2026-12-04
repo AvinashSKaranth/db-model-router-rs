@@ -70,6 +70,7 @@ pub trait DatabaseAdapter: Send + Sync + 'static {
         safe_delete: Option<&str>,
     ) -> Result<u64>;
 
+    /// Execute trusted SQL text with separately bound parameters.
     async fn query(&self, sql: &str, params: &[DbValue]) -> Result<Vec<RowMap>>;
 
     /// Cheap liveness check for readiness probes. SQL default: `SELECT 1`.
@@ -179,7 +180,7 @@ pub const NO_TX_MESSAGE: &str = "Active database adapter does not support transa
 pub trait TransactionAdapter: DatabaseAdapter {
     async fn commit(&self) -> Result<()>;
     async fn rollback(&self) -> Result<()>;
-    /// Upcast (trait upcasting needs Rust 1.86; MSRV is 1.85). Implement as `self`.
+    /// Upcast to the base adapter trait. Implement as `self`.
     fn as_adapter(self: Arc<Self>) -> Arc<dyn DatabaseAdapter>;
 }
 

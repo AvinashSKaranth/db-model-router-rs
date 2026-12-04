@@ -12,7 +12,7 @@ use compact_str::CompactString;
 use sqlx::mysql::{
     MySqlArguments, MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlQueryResult, MySqlRow,
 };
-use sqlx::{Column, MySql, Row, TypeInfo};
+use sqlx::{AssertSqlSafe, Column, MySql, Row, TypeInfo};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -90,7 +90,7 @@ impl MySqlAdapter {
     }
 
     async fn fetch_all(&self, sql: &str, params: &[DbValue], what: &str) -> Result<Vec<MySqlRow>> {
-        let q = bind_all(sqlx::query(sql), params);
+        let q = bind_all(sqlx::query(AssertSqlSafe(sql)), params);
         let res = match &self.conn {
             Conn::Pool(p) => q.fetch_all(p).await,
             Conn::Tx(t) => {
@@ -104,7 +104,7 @@ impl MySqlAdapter {
 
     /// `rows_affected` counts rows *matched*, not changed: sqlx sets CLIENT_FOUND_ROWS.
     async fn execute(&self, sql: &str, params: &[DbValue], what: &str) -> Result<MySqlQueryResult> {
-        let q = bind_all(sqlx::query(sql), params);
+        let q = bind_all(sqlx::query(AssertSqlSafe(sql)), params);
         let res = match &self.conn {
             Conn::Pool(p) => q.execute(p).await,
             Conn::Tx(t) => {
@@ -444,9 +444,8 @@ impl DatabaseAdapter for MySqlAdapter {
         ) {
             let mut g = t.lock().await;
             let tx = g.as_mut().ok_or_else(closed)?;
-            // `&str` carries no arguments, so sqlx sends it as a plain COM_QUERY.
-            let conn: &mut sqlx::MySqlConnection = tx;
-            sqlx::Executor::execute(conn, sql)
+            sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| AppError::Database(format!("MySQL raw query error: {e}")))?;
             return Ok(Vec::new());
