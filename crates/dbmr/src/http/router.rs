@@ -304,7 +304,7 @@ impl Default for RouterOptions {
             bulk_delete: true,
             export: true,
             filters: true,
-            discovery_cache_ttl: Some(std::time::Duration::from_secs(300)),
+            discovery_cache_ttl: Some(std::time::Duration::from_mins(5)),
             prewarm_columns_limit: DEFAULT_PREWARM_COLUMNS_LIMIT,
         }
     }
@@ -326,7 +326,7 @@ impl RouterOptions {
             patch: false,
             delete: false,
             bulk_delete: false,
-            discovery_cache_ttl: Some(std::time::Duration::from_secs(300)),
+            discovery_cache_ttl: Some(std::time::Duration::from_mins(5)),
             prewarm_columns_limit: DEFAULT_PREWARM_COLUMNS_LIMIT,
         }
     }

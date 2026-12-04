@@ -43,9 +43,11 @@ SQLite, PostgreSQL, MySQL, MSSQL and Oracle (default 10 / 0 / 30 s). DynamoDB:
 
 ## Install
 
+Requires Rust 1.94 or later.
+
 ```toml
 [dependencies]
-dbmr = "0.0.4"            # features: sqlite (default), postgres, mysql, ...
+dbmr = "0.0.5"            # features: sqlite (default), postgres, mysql, ...
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"

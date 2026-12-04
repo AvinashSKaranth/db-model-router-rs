@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chrono::SecondsFormat;
 use compact_str::CompactString;
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgPool, PgPoolOptions, PgRow};
-use sqlx::{Column, Postgres, Row, TypeInfo};
+use sqlx::{AssertSqlSafe, Column, Postgres, Row, TypeInfo};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::str::FromStr;
@@ -88,7 +88,7 @@ impl PostgresAdapter {
     }
 
     async fn fetch_all(&self, sql: &str, params: &[DbValue]) -> Result<Vec<PgRow>> {
-        let q = bind_all(sqlx::query(sql), params);
+        let q = bind_all(sqlx::query(AssertSqlSafe(sql)), params);
         let res = match &self.conn {
             Conn::Pool(p) => q.fetch_all(p).await,
             Conn::Tx(t) => {
@@ -101,7 +101,7 @@ impl PostgresAdapter {
     }
 
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64> {
-        let q = bind_all(sqlx::query(sql), params);
+        let q = bind_all(sqlx::query(AssertSqlSafe(sql)), params);
         let res = match &self.conn {
             Conn::Pool(p) => q.execute(p).await,
             Conn::Tx(t) => {

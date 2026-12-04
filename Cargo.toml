@@ -7,9 +7,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.5"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.94"
 license = "MIT"
 authors = ["eForge", "Avinash S Karanth"]
 repository = "https://github.com/AvinashSKaranth/db-model-router-rs"
@@ -33,7 +33,6 @@ futures = "0.3"
 
 # Observability
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Cryptography & Security
 aes-gcm = "0.10"
@@ -56,7 +55,7 @@ clap = { version = "4.5", features = ["derive"] }
 proptest = "1.6"
 
 # Database drivers
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "rust_decimal", "chrono", "json", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "rust_decimal", "chrono", "json", "uuid"] }
 redis = { version = "0.28", default-features = false, features = ["tokio-comp"] }
 mongodb = { version = "3.2", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
 tiberius = { version = "0.12", default-features = false, features = ["tokio", "rust_decimal", "chrono", "native-tls"] }
