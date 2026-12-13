@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-13
+
+### Changed (breaking)
+
+- HTTP `POST` routes (collection single create, collection bulk create, and item `POST`) now
+  return `201 Created` instead of `200 OK`, and the generated OpenAPI 3.1 spec documents `201`.
+
+### Added
+
+- `RowMapExt` trait (`dbmr::RowMapExt`, `dbmr::core::types::RowMapExt`) providing `set(key, val)`
+  and `unset(key)` (wrapping `IndexMap::shift_remove` to avoid the deprecated `IndexMap::remove`).
+
+### Documentation
+
+- Clarified in `skills/dbmr/SKILL.md` that `PUT` validates every required column (full replace),
+  `PATCH` performs partial updates, and `POST` returns `201 Created`.
+
 ## [0.0.5] - 2026-12-04
 
 ### Security

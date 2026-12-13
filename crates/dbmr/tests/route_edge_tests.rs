@@ -79,7 +79,7 @@ async fn seed(app: &Router) {
         Some(json!({"data": [{"name": "Ann", "age": 30}, {"name": "Bob", "age": 40}]})),
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::CREATED);
 }
 
 const BAD_FILTER: &str = r#"{"filter": [[["age", "bogus", 1]]]}"#;
@@ -88,7 +88,7 @@ const BAD_FILTER: &str = r#"{"filter": [[["age", "bogus", 1]]]}"#;
 async fn single_row_bulk_insert_summary_carries_id() {
     let app = app().await;
     let (s, v) = call(&app, "POST", "/", Some(json!({"data": [{"name": "Ann"}]}))).await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::CREATED);
     assert_eq!(v["rows"], 1);
     assert_eq!(v["type"], "success");
     assert_eq!(v["id"], 1);

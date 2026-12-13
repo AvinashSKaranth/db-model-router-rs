@@ -252,7 +252,7 @@ async fn inserts_get_the_scope_value() {
         json!({"data": [{"tenant_id": "b", "title": "injected"}]}),
     )
     .await;
-    assert_eq!(st, 200, "{v}");
+    assert_eq!(st, 201, "{v}");
     let (st, v) = call(
         &app,
         "POST",
@@ -261,7 +261,7 @@ async fn inserts_get_the_scope_value() {
         json!({"tenant_id": "b", "title": "x"}),
     )
     .await;
-    assert_eq!((st, &v["tenant_id"]), (200, &json!("a")), "{v}");
+    assert_eq!((st, &v["tenant_id"]), (201, &json!("a")), "{v}");
     let (st, v) = call(
         &app,
         "POST",
@@ -270,7 +270,7 @@ async fn inserts_get_the_scope_value() {
         json!({"title": "no tenant sent"}),
     )
     .await;
-    assert_eq!((st, &v["tenant_id"]), (200, &json!("a")), "{v}");
+    assert_eq!((st, &v["tenant_id"]), (201, &json!("a")), "{v}");
     assert_eq!(b_rows(&m).await.len(), 1, "nothing landed in b");
 }
 
@@ -300,7 +300,7 @@ async fn a_list_scope_reads_all_and_writes_one_of_them() {
         json!({"title": "ok", "tenant_id": "b"}),
     )
     .await;
-    assert_eq!((st, &v["tenant_id"]), (200, &json!("b")), "{v}");
+    assert_eq!((st, &v["tenant_id"]), (201, &json!("b")), "{v}");
     let (st, _) = call(&app, "PATCH", "/notes/2", "a,b", json!({"tenant_id": "c"})).await;
     assert_eq!(st, 422);
     let (st, _) = call(&app, "PATCH", "/notes/2", "a,b", json!({"title": "both"})).await;
@@ -381,7 +381,7 @@ async fn nested_routes_scope_by_path_parameter() {
         create_model_router(books).route_layer(middleware::from_fn(author_scope)),
     );
     let (st, v) = call(&app, "POST", "/authors/1/books", "", json!({"title": "t1"})).await;
-    assert_eq!((st, &v["author_id"]), (200, &json!(1)), "{v}");
+    assert_eq!((st, &v["author_id"]), (201, &json!(1)), "{v}");
     let (_, v) = call(&app, "GET", "/authors/1/books", "", json!({})).await;
     assert_eq!(v["count"], 1);
     let (_, v) = call(&app, "GET", "/authors/2/books", "", json!({})).await;

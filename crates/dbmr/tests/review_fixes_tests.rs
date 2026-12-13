@@ -240,7 +240,10 @@ async fn envelope_shaped_input_is_stored_as_plaintext_and_reads_keep_working() {
         json!({"name": "Eve", "email": "eve@x.io", "secret": forged}),
     )
     .await;
-    assert_eq!((st, v["secret"].as_str()), (StatusCode::OK, Some(forged)));
+    assert_eq!(
+        (st, v["secret"].as_str()),
+        (StatusCode::CREATED, Some(forged))
+    );
     // The stored value is a real envelope around the forged text, so the list still reads.
     let (st, v) = send(&app, "GET", "/", &[], Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{v}");
@@ -288,7 +291,7 @@ async fn discover_method_override_works_on_collections_only() {
         json!({"name": "Cy", "email": "cy@x.io"}),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::CREATED);
     assert_eq!(count(&m).await, 3);
 }
 
@@ -407,7 +410,11 @@ async fn nested_path_parameters_confine_writes_and_survive_read_hooks() {
         json!({"author_id": 2, "title": "new"}),
     )
     .await;
-    assert_eq!((st, &v["author_id"]), (StatusCode::OK, &json!(1)), "{v}");
+    assert_eq!(
+        (st, &v["author_id"]),
+        (StatusCode::CREATED, &json!(1)),
+        "{v}"
+    );
     let stored = books
         .adapter()
         .query("SELECT title FROM books WHERE id = 2", &[])
@@ -500,7 +507,7 @@ async fn hidden_keys_inside_json_columns_and_hidden_ids_stay_hidden() {
     .await;
     assert_eq!(
         (st, &v["note"]),
-        (StatusCode::OK, &json!({"city": "X"})),
+        (StatusCode::CREATED, &json!({"city": "X"})),
         "{v}"
     );
     assert!(v.get("id").is_none());
@@ -523,7 +530,7 @@ async fn hidden_keys_inside_json_columns_and_hidden_ids_stay_hidden() {
         json!({"data": [{"name": "Bob", "email": "bob@x.io"}]}),
     )
     .await;
-    assert_eq!((st, &v["rows"]), (StatusCode::OK, &json!(1)), "{v}");
+    assert_eq!((st, &v["rows"]), (StatusCode::CREATED, &json!(1)), "{v}");
     assert!(v.get("id").is_none(), "{v}");
 }
 

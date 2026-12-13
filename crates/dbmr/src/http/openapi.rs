@@ -274,8 +274,16 @@ fn bulk_body(item: Value) -> Value {
 
 /// Success response plus the standard error responses.
 fn responses(ok: Value, versioned: bool) -> Value {
+    responses_with_status("200", ok, versioned)
+}
+
+fn created_responses(ok: Value, versioned: bool) -> Value {
+    responses_with_status("201", ok, versioned)
+}
+
+fn responses_with_status(status: &str, ok: Value, versioned: bool) -> Value {
     let mut r = Map::new();
-    r.insert("200".into(), ok);
+    r.insert(status.into(), ok);
     let mut codes = vec![
         ("400", "Malformed input"),
         ("401", "Unauthorized"),
@@ -365,9 +373,9 @@ fn collection_ops(
                         bulk_obj
                     ]
                 }));
-                let r = responses(
+                let r = created_responses(
                     json!({
-                        "description": "Success (single record or bulk summary)",
+                        "description": "Created (single record or bulk summary)",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -391,7 +399,7 @@ fn collection_ops(
                 (
                     body,
                     format!("Insert one {name}"),
-                    responses(ok(schema_ref(name), false), false),
+                    created_responses(ok(schema_ref(name), false), false),
                 )
             }
             (false, true) => {
@@ -399,7 +407,7 @@ fn collection_ops(
                 (
                     body,
                     format!("Insert many {name}"),
-                    responses(summary(), false),
+                    created_responses(summary(), false),
                 )
             }
             (false, false) => unreachable!(),
@@ -497,7 +505,7 @@ fn item_ops(name: &str, m: &Model, o: &RouterOptions, params: Vec<Value>) -> Map
                 format!("Insert one {name} (path id ignored)"),
                 &params,
                 Some(b),
-                responses(record(), false),
+                created_responses(record(), false),
             ),
         );
     }

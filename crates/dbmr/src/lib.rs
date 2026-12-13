@@ -19,7 +19,7 @@ pub mod kafka;
 pub use adapters::{DatabaseAdapter, TransactionAdapter};
 pub use core::{
     AppError, Context, CurrentUser, DbValue, EncryptionConfig, Model, ModelHooks, Query, Result,
-    RowMap, Scope, Transaction,
+    RowMap, RowMapExt, Scope, Transaction,
 };
 pub use core::{Page, TypedModel};
 pub use http::create_model_router;

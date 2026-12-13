@@ -118,7 +118,7 @@ async fn seed(app: &Router) {
         ]})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
 }
 
 const NOT_FOUND: &str = r#"{"message":"Not Found","type":"danger"}"#;
@@ -133,7 +133,7 @@ async fn single_insert_ignores_path_id_and_pk() {
         Some(json!({"id": 99, "name": "Ann", "email": "ann@x.io"})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::CREATED);
     let rec = r.json();
     assert_eq!(rec["id"], 1);
     assert_eq!(rec["name"], "Ann");
@@ -156,7 +156,7 @@ async fn bulk_put_requires_data_array_and_post_takes_one_object() {
         Some(json!({"id": 9, "name": "Ann", "email": "ann@x.io"})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     assert_eq!(
         (&r.json()["id"], &r.json()["name"]),
         (&json!(1), &json!("Ann"))
@@ -175,7 +175,7 @@ async fn bulk_insert_summary() {
         ]})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::CREATED);
     let b = r.json();
     assert_eq!(b["rows"], 2);
     assert_eq!(b["type"], "success");
