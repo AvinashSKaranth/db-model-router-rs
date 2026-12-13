@@ -6,6 +6,26 @@ use serde::{Deserialize, Serialize};
 /// Internal row representation: keyed by compact string with strongly-typed values.
 pub type RowMap = IndexMap<CompactString, DbValue>;
 
+/// Ergonomic helpers for mutating a [`RowMap`] in hooks and application code.
+pub trait RowMapExt {
+    /// Insert or overwrite a column value, converting `key` and `val` via `Into`.
+    fn set(&mut self, key: impl Into<CompactString>, val: impl Into<DbValue>) -> Option<DbValue>;
+
+    /// Remove a column while preserving column order (delegates to `IndexMap::shift_remove`,
+    /// avoiding the deprecated `IndexMap::remove`).
+    fn unset(&mut self, key: &str) -> Option<DbValue>;
+}
+
+impl RowMapExt for RowMap {
+    fn set(&mut self, key: impl Into<CompactString>, val: impl Into<DbValue>) -> Option<DbValue> {
+        self.insert(key.into(), val.into())
+    }
+
+    fn unset(&mut self, key: &str) -> Option<DbValue> {
+        self.shift_remove(key)
+    }
+}
+
 /// Internal typed database values without JSON tree intermediate allocations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -257,5 +277,16 @@ mod tests {
             "170141183460469231731687303715884105727"
         );
         assert_eq!(back["b"].to_string(), "12345678901234567.89");
+    }
+
+    #[test]
+    fn row_map_ext_set_and_unset() {
+        let mut r = RowMap::new();
+        r.set("id", 42_i32);
+        r.set("name", "Alice");
+        assert_eq!(r.get("id"), Some(&DbValue::Int(42)));
+        assert_eq!(r.get("name"), Some(&DbValue::Text("Alice".into())));
+        assert_eq!(r.unset("name"), Some(DbValue::Text("Alice".into())));
+        assert!(!r.contains_key("name"));
     }
 }

@@ -75,8 +75,8 @@ Cargo: `dbmr = "0.0.1"` (or `dbmr = { version = "0.0.1", features = ["postgres"]
 | `/:resource` | `GET` | Bulk | Query params (`?page=0&size=30`) | `{"data": [...], "count": total}` | Paged collection list |
 | `/:resource` | `OPTIONS` | Discovery | None | `{"resource": "collection", "methods": [...]}` | Allowed methods + `Allow` header |
 | `/:resource` | `DISCOVER` | Discovery | `?column=col&q=term` or `{"column":"col","query":"term"}` | `{"columns": [...]}` or `{"column": "col", "values": [...]}` | Discovers filterable columns & cardinality (fixed enum <=50, searchable >50 with >=3 chars). Pre-warmed & cached in-memory on start. Forbidden on item routes |
-| `/:resource` | `POST` | Individual | `{ "name": "Alice" }` | `{ "id": 1, "name": "Alice", ... }` | Single create returns record |
-| `/:resource` | `POST` | Bulk | `{"data": [{ "name": "Alice" }, ...]}` | `{"rows": n, "message": "...", "type": "success"}` | Bulk insert summary |
+| `/:resource` | `POST` | Individual | `{ "name": "Alice" }` | `{ "id": 1, "name": "Alice", ... }` | `201 Created`; single create returns record |
+| `/:resource` | `POST` | Bulk | `{"data": [{ "name": "Alice" }, ...]}` | `{"rows": n, "message": "...", "type": "success"}` | `201 Created`; bulk insert summary |
 | `/:resource` | `PUT` | Bulk | `{"data": [{ "id": 1, ... }, ...]}` | `{"rows": n, "message": "...", "type": "success"}` | Bulk update summary |
 | `/:resource` | `DELETE` | Bulk | Filter criteria object | `{"rows": n, "message": "...", "type": "success"}` | A matching filter is required |
 | `/:resource/:id` | `GET` | Individual | None | `{ "id": 1, ... }` | Exact literal PK equality |
@@ -84,6 +84,8 @@ Cargo: `dbmr = "0.0.1"` (or `dbmr = { version = "0.0.1", features = ["postgres"]
 | `/:resource/:id` | `PUT` | Individual | `{ "name": "Alice Updated" }` | `{ "id": 1, ... }` | Replace record (preserves PK) |
 | `/:resource/:id` | `PATCH` | Individual | `{ "name": "Alice" }` | `{ "id": 1, ... }` | Partial update record |
 | `/:resource/:id` | `DELETE` | Individual | None | `{"rows": 1, "message": "...", "type": "success"}` | Deletes at most 1 row |
+
+> `PUT` validates every required column (full replace); use `PATCH` for partial updates. `POST` returns `201 Created`.
 
 ## Rules generated code gets wrong
 

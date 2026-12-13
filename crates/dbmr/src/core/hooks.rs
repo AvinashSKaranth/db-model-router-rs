@@ -2,13 +2,13 @@
 //!
 //! ```
 //! use dbmr::core::hooks::ModelHooks;
-//! use dbmr::core::types::DbValue;
+//! use dbmr::core::types::RowMapExt;
 //!
 //! let hooks = ModelHooks::new()
 //!     .before_save(|mut row, ctx| async move {
 //!         // ctx.user is whatever the HTTP layer (or your code) put there
 //!         if let Some(tenant) = ctx.user.get("tenant_id").and_then(|v| v.as_str()) {
-//!             row.insert("tenant_id".into(), DbValue::from(tenant));
+//!             row.set("tenant_id", tenant);
 //!         }
 //!         Ok(row)
 //!     })

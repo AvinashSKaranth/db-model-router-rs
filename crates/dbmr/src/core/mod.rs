@@ -34,6 +34,6 @@ pub use query::Query;
 pub use transaction::Transaction;
 pub use typed::{Page, TypedModel};
 pub use types::{
-    json_to_row, row, row_to_json, DbValue, FindResult, GetOptions, RowMap, SortDirection, SortKey,
-    WriteSummary,
+    json_to_row, row, row_to_json, DbValue, FindResult, GetOptions, RowMap, RowMapExt,
+    SortDirection, SortKey, WriteSummary,
 };

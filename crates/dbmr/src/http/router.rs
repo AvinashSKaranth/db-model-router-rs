@@ -511,6 +511,11 @@ fn ok_json(v: Value) -> Response {
     (StatusCode::OK, Json(v)).into_response()
 }
 
+fn created(mut resp: Response) -> Response {
+    *resp.status_mut() = StatusCode::CREATED;
+    resp
+}
+
 /// `ETag: "<version>"` when the model is versioned and `rec` carries the version.
 fn with_etag(mut resp: Response, m: &Model, rec: &Value) -> Response {
     let tag = m
@@ -1207,7 +1212,7 @@ async fn collection_inner(
                 if res.is_ok() {
                     st.invalidate_discovery_cache().await;
                 }
-                return Ok(res.map_or_else(|e| error_response(&e), |r| record_json(m, r)));
+                return Ok(res.map_or_else(|e| error_response(&e), |r| created(record_json(m, r))));
             }
             let Some(data) = data_array(&body) else {
                 return Err(bad_request("Request body must contain a 'data' array"));
@@ -1221,7 +1226,13 @@ async fn collection_inner(
             if r.is_ok() {
                 st.invalidate_discovery_cache().await;
             }
-            r.map(|s| summary_json(m, &s))
+            r.map(|s| {
+                if post {
+                    created(summary_json(m, &s))
+                } else {
+                    summary_json(m, &s)
+                }
+            })
         }
         "DELETE" => {
             if !opts.bulk_delete {
@@ -1321,7 +1332,7 @@ async fn item_inner(
             if r.is_ok() {
                 st.invalidate_discovery_cache().await;
             }
-            r.map(|r| record_json(m, r))
+            r.map(|r| created(record_json(m, r)))
         }
         "PUT" | "PATCH" => {
             let body = req.write_body(m);

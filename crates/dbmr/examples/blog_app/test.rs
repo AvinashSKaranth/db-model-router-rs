@@ -76,7 +76,11 @@ pub async fn test_authors(app: &Router) -> (i64, i64) {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Create author 1 failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "Create author 1 failed: {body}"
+    );
     let a1_id = body["id"].as_i64().expect("author 1 id");
 
     // 2. Create author 2
@@ -91,7 +95,11 @@ pub async fn test_authors(app: &Router) -> (i64, i64) {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Create author 2 failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "Create author 2 failed: {body}"
+    );
     let a2_id = body["id"].as_i64().expect("author 2 id");
 
     // 3. Validation failure: invalid email format
@@ -148,7 +156,7 @@ pub async fn test_posts(app: &Router, author_id: i64) -> i64 {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Post creation failed: {body}");
+    assert_eq!(status, StatusCode::CREATED, "Post creation failed: {body}");
     let post_id = body["id"].as_i64().expect("post id");
     assert_eq!(body["title"], "Building Fast Microservices with Rust!");
     assert_eq!(body["slug"], "building-fast-microservices-with-rust");
@@ -171,7 +179,7 @@ pub async fn test_posts(app: &Router, author_id: i64) -> i64 {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::CREATED);
     let draft_id = body["id"].as_i64().expect("draft id");
 
     // 4. Soft-delete the draft
@@ -203,7 +211,11 @@ pub async fn test_comments(app: &Router, post_id: i64, author_id: i64) {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Comment creation failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "Comment creation failed: {body}"
+    );
     assert_eq!(body["post_id"], post_id);
 
     // 2. Query comments strictly through nested route
@@ -227,7 +239,7 @@ pub async fn test_likes(app: &Router, post_id: i64, author_id: i64) {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Like creation failed: {body}");
+    assert_eq!(status, StatusCode::CREATED, "Like creation failed: {body}");
 
     // 2. Duplicate like from same author on same post returns 409 Conflict
     let (status, _, _) = call(
@@ -261,7 +273,7 @@ pub async fn test_shares(app: &Router, post_id: i64, author_id: i64) {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Share creation failed: {body}");
+    assert_eq!(status, StatusCode::CREATED, "Share creation failed: {body}");
 
     // 2. Invalid platform fails with 422
     let (status, _, _) = call(
@@ -332,7 +344,7 @@ pub async fn test_bulk_creation(app: &Router, author_id: i64) {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Bulk creation failed: {body}");
+    assert_eq!(status, StatusCode::CREATED, "Bulk creation failed: {body}");
     assert_eq!(body["rows"], 2, "Expected 2 created rows in bulk response");
     assert_eq!(body["type"], "success");
 }

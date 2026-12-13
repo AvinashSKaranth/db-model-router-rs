@@ -205,13 +205,13 @@ async fn single_and_bulk_flags_are_independent_and_export_can_be_off() {
     };
     let app = create_model_router_with(accounts, opts);
     let r = call(&app, "POST", "/0", Some(json!({"name": "Ann"}))).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     let r = call(&app, "POST", "/", Some(json!({"data": [{"name": "B"}]}))).await;
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
     let r = call(&app, "POST", "/", Some(json!({"name": "B"}))).await;
     assert_eq!(
         r.status,
-        StatusCode::OK,
+        StatusCode::CREATED,
         "single create on the collection route"
     );
     let r = call(&app, "GET", "/", None).await;
@@ -237,7 +237,7 @@ async fn hidden_columns_are_not_writable_or_filterable() {
         Some(json!({"name": "Ann", "password_hash": "evil"})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     assert!(r.json().get("password_hash").is_none());
     let r = call(
         &app,
@@ -246,7 +246,7 @@ async fn hidden_columns_are_not_writable_or_filterable() {
         Some(json!({"data": [{"name": "Bob", "password_hash": "evil"}]})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     let r = call(
         &app,
         "PATCH",
@@ -313,7 +313,7 @@ async fn etag_and_if_match_drive_optimistic_locking() {
     let (accounts, _) = models(true).await;
     let app = create_model_router(accounts);
     let r = call(&app, "POST", "/0", Some(json!({"name": "Ann"}))).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     assert_eq!(r.etag(), Some("\"1\""));
     let r = call(&app, "GET", "/1", None).await;
     assert_eq!(r.etag(), Some("\"1\""));
@@ -580,7 +580,7 @@ async fn openapi_document_follows_models_and_options() {
     assert_eq!(single["not"]["required"], json!(["data"]));
     assert_eq!(single["not"]["properties"]["data"]["type"], "array");
     let schema =
-        &paths["/accounts"]["post"]["responses"]["200"]["content"]["application/json"]["schema"];
+        &paths["/accounts"]["post"]["responses"]["201"]["content"]["application/json"]["schema"];
     assert_eq!(
         schema["oneOf"][0]["allOf"][0]["$ref"],
         "#/components/schemas/accounts"
