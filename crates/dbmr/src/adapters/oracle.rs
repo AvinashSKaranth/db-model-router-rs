@@ -415,7 +415,16 @@ impl DatabaseAdapter for OracleAdapter {
                     order_clause
                 )
             }
-            (None, _) => {
+            (None, Some(o)) => {
+                let order_clause = compile_order_by(dialect, sort);
+                format!(
+                    "SELECT * FROM {}{}{} OFFSET {o} ROWS",
+                    dialect.quote_identifier(table),
+                    where_comp.clause,
+                    order_clause
+                )
+            }
+            (None, None) => {
                 let order_clause = compile_order_by(dialect, sort);
                 format!(
                     "SELECT * FROM {}{}{}",
@@ -427,7 +436,11 @@ impl DatabaseAdapter for OracleAdapter {
         };
 
         let rows = self.query(&q_str, &where_comp.params).await?;
-        let count = rows.len() as u64;
+        let count = if options.count {
+            self.count(table, filter, safe_delete).await?
+        } else {
+            rows.len() as u64
+        };
         Ok(FindResult { data: rows, count })
     }
 
@@ -500,6 +513,24 @@ impl DatabaseAdapter for OracleAdapter {
                 id: None,
                 record: None,
             });
+        }
+        if self.tx.is_none() && data.len() > 1 {
+            let tx = self.begin_tx().await?;
+            match tx
+                .clone()
+                .as_adapter()
+                .insert_rows(table, data, _unique)
+                .await
+            {
+                Ok(s) => {
+                    tx.commit().await?;
+                    return Ok(s);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            }
         }
 
         let dialect = SqlDialect::Oracle;
@@ -580,10 +611,27 @@ impl DatabaseAdapter for OracleAdapter {
             });
         }
 
-        let unique_cols = unique
-            .first()
-            .cloned()
-            .unwrap_or_else(|| vec!["id".to_string()]);
+        let Some(unique_cols) = unique.first().filter(|u| !u.is_empty()) else {
+            return self.insert_rows(table, data, unique).await;
+        };
+        if self.tx.is_none() {
+            let tx = self.begin_tx().await?;
+            match tx
+                .clone()
+                .as_adapter()
+                .upsert_rows(table, data, unique)
+                .await
+            {
+                Ok(s) => {
+                    tx.commit().await?;
+                    return Ok(s);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
         let dialect = SqlDialect::Oracle;
 
         for row in data {
@@ -611,7 +659,11 @@ impl DatabaseAdapter for OracleAdapter {
                 // Update
                 let non_key_pairs: Vec<(&CompactString, &DbValue)> = row
                     .iter()
-                    .filter(|(k, _)| !unique_cols.contains(&k.to_string()))
+                    .filter(|(k, _)| {
+                        !unique_cols
+                            .iter()
+                            .any(|u| u.eq_ignore_ascii_case(k.as_str()))
+                    })
                     .collect();
 
                 if !non_key_pairs.is_empty() {
@@ -721,10 +773,16 @@ impl DatabaseAdapter for OracleAdapter {
         let trimmed = sql.trim_start();
         let upper = trimmed.to_uppercase();
         if upper.starts_with("SELECT") || upper.starts_with("WITH") {
-            let mut res = conn
-                .query(sql, &oracle_params)
-                .await
-                .map_err(|e| conn.fail("query", e))?;
+            let mut res = conn.query(sql, &oracle_params).await.map_err(|e| {
+                let msg = e.to_string();
+                let hint = crate::adapters::compiler::placeholder_hint(
+                    SqlDialect::Oracle,
+                    sql,
+                    params,
+                    &msg,
+                );
+                conn.fail("query", format!("{msg}{hint}"))
+            })?;
             // CLOB/BLOB columns arrive as locators; read them while the connection is held.
             for row in &mut res.rows {
                 let mut values =
@@ -746,9 +804,16 @@ impl DatabaseAdapter for OracleAdapter {
 
             Ok(query_result_to_rowmaps(&res))
         } else {
-            conn.execute(sql, &oracle_params)
-                .await
-                .map_err(|e| conn.fail("execute", e))?;
+            conn.execute(sql, &oracle_params).await.map_err(|e| {
+                let msg = e.to_string();
+                let hint = crate::adapters::compiler::placeholder_hint(
+                    SqlDialect::Oracle,
+                    sql,
+                    params,
+                    &msg,
+                );
+                conn.fail("execute", format!("{msg}{hint}"))
+            })?;
             if !upper.starts_with("CREATE")
                 && !upper.starts_with("DROP")
                 && !upper.starts_with("ALTER")

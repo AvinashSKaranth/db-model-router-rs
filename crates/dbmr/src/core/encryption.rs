@@ -152,9 +152,7 @@ pub fn encrypt(plaintext: &str, key: &[u8; 32], version: u32) -> Result<String> 
 /// Returns [`AppError::Encryption`] if authentication tag mismatches or key is missing.
 pub fn decrypt(envelope: &str, keyring: &HashMap<u32, [u8; 32]>) -> Result<String> {
     let Some(caps) = ENVELOPE_RE.captures(envelope) else {
-        return Err(AppError::Encryption(format!(
-            "Invalid envelope format: {envelope}"
-        )));
+        return Err(AppError::Encryption("Invalid envelope format".to_string()));
     };
 
     let version: u32 = caps[1]

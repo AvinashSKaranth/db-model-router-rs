@@ -1338,3 +1338,135 @@ async fn test_filters_route_cardinality_and_search() {
         .clone();
     assert_eq!(sec_col["filterable"], false);
 }
+
+#[tokio::test]
+async fn allowlists_default_sort_and_after_find_before_select() {
+    use dbmr::core::hooks::ModelHooks;
+    use dbmr::core::types::RowMapExt;
+
+    let db = SqliteAdapter::connect("sqlite::memory:").await.unwrap();
+    db.query(
+        "CREATE TABLE stories (id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT NOT NULL, body TEXT NOT NULL, is_members_only INTEGER NOT NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    db.query(
+        "INSERT INTO stories (status, body, is_members_only) VALUES ('open', 'public text', 0), ('closed', 'secret text', 1)",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Undeclared columns rejected at build time
+    assert!(Model::builder(db.clone(), "stories")
+        .column("id", "integer")
+        .discover_columns(["missing"])
+        .build()
+        .is_err());
+    assert!(Model::builder(db.clone(), "stories")
+        .column("id", "integer")
+        .filterable_columns(["missing"])
+        .build()
+        .is_err());
+    assert!(Model::builder(db.clone(), "stories")
+        .column("id", "integer")
+        .default_sort("-missing")
+        .build()
+        .is_err());
+
+    let hooks = ModelHooks::new().after_find(|mut rows, _ctx| async move {
+        for r in &mut rows {
+            if matches!(r.get("is_members_only"), Some(dbmr::DbValue::Bool(true))) {
+                r.set("body", "[members only]");
+            }
+        }
+        Ok(rows)
+    });
+
+    let model = Model::builder(db, "stories")
+        .column("id", "integer")
+        .column("status", "string")
+        .column("body", "string")
+        .column("is_members_only", "boolean")
+        .discover_columns(["status"])
+        .filterable_columns(["status"])
+        .default_sort("-id")
+        .hooks(hooks)
+        .build()
+        .unwrap();
+    let app = Router::new().nest("/stories", create_model_router(model));
+
+    // default_sort("-id") returns row 2 first when sort= is omitted
+    let r_list = send(&app, "GET", "/stories", None, &[], None).await;
+    assert_eq!(r_list.status, StatusCode::OK);
+    let data = r_list.json()["data"].as_array().unwrap().clone();
+    assert_eq!(data[0]["id"], json!(2));
+    assert_eq!(data[1]["id"], json!(1));
+
+    // Explicit sort= overrides default_sort
+    let r_asc = send(&app, "GET", "/stories?sort=id", None, &[], None).await;
+    assert_eq!(r_asc.status, StatusCode::OK);
+    assert_eq!(r_asc.json()["data"][0]["id"], json!(1));
+
+    // select_columns runs AFTER after_find so masking sees is_members_only
+    let r_sel = send(
+        &app,
+        "GET",
+        "/stories/2?select_columns=status,body",
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r_sel.status, StatusCode::OK);
+    let body = r_sel.json();
+    assert_eq!(body["body"], json!("[members only]"));
+    assert!(body.get("is_members_only").is_none());
+
+    // filterable_columns allows status, rejects body with 422 (list & bulk delete)
+    assert_eq!(
+        send(&app, "GET", "/stories?status=open", None, &[], None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, "GET", "/stories?body=%secret%", None, &[], None)
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(
+            &app,
+            "DELETE",
+            "/stories",
+            Some(json!({"body": "secret text"})),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // discover_columns allows status, rejects body with 422, and lists only status
+    assert_eq!(
+        send(&app, "DISCOVER", "/stories?column=body", None, &[], None)
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let r_disc_ok = send(&app, "DISCOVER", "/stories?column=status", None, &[], None).await;
+    assert_eq!(r_disc_ok.status, StatusCode::OK);
+    let r_disc_all = send(&app, "DISCOVER", "/stories", None, &[], None).await;
+    assert_eq!(r_disc_all.status, StatusCode::OK);
+    let cols: Vec<_> = r_disc_all.json()["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["column"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(cols, vec!["status"]);
+}

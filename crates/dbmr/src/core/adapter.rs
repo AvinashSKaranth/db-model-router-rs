@@ -71,6 +71,9 @@ pub trait DatabaseAdapter: Send + Sync + 'static {
     ) -> Result<u64>;
 
     /// Execute trusted SQL text with separately bound parameters.
+    ///
+    /// Placeholders are dialect-specific: PostgreSQL requires `$1, $2, ...` (not `?`);
+    /// SQLite and MySQL/MariaDB use `?`.
     async fn query(&self, sql: &str, params: &[DbValue]) -> Result<Vec<RowMap>>;
 
     /// Cheap liveness check for readiness probes. SQL default: `SELECT 1`.

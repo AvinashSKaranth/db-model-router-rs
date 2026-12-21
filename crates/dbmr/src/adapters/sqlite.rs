@@ -107,7 +107,11 @@ impl SqliteAdapter {
                 q.fetch_all(&mut **tx).await
             }
         };
-        res.map_err(|e| AppError::Database(format!("SQLite query error: {e}")))
+        res.map_err(|e| {
+            let msg = e.to_string();
+            let hint = crate::adapters::compiler::placeholder_hint(D, sql, params, &msg);
+            AppError::Database(format!("SQLite query error: {msg}{hint}"))
+        })
     }
 
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64> {
@@ -120,8 +124,11 @@ impl SqliteAdapter {
                 q.execute(&mut **tx).await
             }
         };
-        res.map(|r| r.rows_affected())
-            .map_err(|e| AppError::Database(format!("SQLite query error: {e}")))
+        res.map(|r| r.rows_affected()).map_err(|e| {
+            let msg = e.to_string();
+            let hint = crate::adapters::compiler::placeholder_hint(D, sql, params, &msg);
+            AppError::Database(format!("SQLite query error: {msg}{hint}"))
+        })
     }
 
     /// Insert (or upsert on `target`) each row; the caller provides atomicity.
@@ -257,7 +264,8 @@ impl DatabaseAdapter for SqliteAdapter {
         let limit_sql = match (options.limit, options.offset) {
             (Some(l), Some(o)) => format!(" LIMIT {l} OFFSET {o}"),
             (Some(l), None) => format!(" LIMIT {l}"),
-            _ => String::new(),
+            (None, Some(o)) => format!(" LIMIT -1 OFFSET {o}"),
+            (None, None) => String::new(),
         };
         let sql = format!(
             "SELECT * FROM {}{}{}{}",

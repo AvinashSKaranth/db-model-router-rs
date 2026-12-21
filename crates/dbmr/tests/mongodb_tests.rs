@@ -365,8 +365,8 @@ async fn test_mongo_cov_filter_operators() {
     );
     // Regex metacharacters in the pattern are literal.
     assert_eq!(q(cond("name", Like, Text("%.*%".into()))).await, v(&[]));
-    // A non-text LIKE pattern matches everything (empty regex).
-    assert_eq!(q(cond("name", Like, Int(5))).await.len(), 4);
+    // A non-text LIKE pattern is stringified, never an empty match-all regex.
+    assert_eq!(q(cond("name", Like, Int(5))).await.len(), 0);
 
     assert_eq!(
         q(cond("name", In, Json(json!(["bob", "dave"])))).await,

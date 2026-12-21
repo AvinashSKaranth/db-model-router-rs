@@ -89,11 +89,10 @@ pub fn compile_columns(columns: &IndexMap<String, String>) -> Vec<CompiledColumn
                 .find(|p| *p != "required" && *p != "encrypted")
                 .map_or("string", |p| p.split(':').next().unwrap_or(p));
 
-            let encrypted_path = if encrypted && name.contains('.') {
-                let segments: Vec<&str> = name.split('.').collect();
-                Some(EncryptedPath {
-                    parent_col: CompactString::new(segments[0]),
-                    nested_key: CompactString::new(segments[1]),
+            let encrypted_path = if encrypted {
+                name.split_once('.').map(|(parent, rest)| EncryptedPath {
+                    parent_col: CompactString::new(parent),
+                    nested_key: CompactString::new(rest),
                 })
             } else {
                 None

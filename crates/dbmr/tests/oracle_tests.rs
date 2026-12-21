@@ -372,9 +372,13 @@ async fn cov_oracle_paging_upsert_and_errors() {
     a.upsert_rows(t, &[mk("e", 5)], &[vec!["code".into(), "absent".into()]])
         .await
         .unwrap();
-    a.upsert_rows(t, &[dbmr::core::types::row([("id", DbValue::Int(1))])], &[])
-        .await
-        .unwrap();
+    a.upsert_rows(
+        t,
+        &[dbmr::core::types::row([("id", DbValue::Int(1))])],
+        &[vec!["id".into()]],
+    )
+    .await
+    .unwrap();
     assert_eq!(a.count(t, &FilterExpr::empty(), None).await.unwrap(), 5);
 
     let s = a

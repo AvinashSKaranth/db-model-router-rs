@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7] - 2026-12-21
+
+### Added
+
+- `ModelBuilder::discover_columns(...)` and `ModelBuilder::filterable_columns(...)` allowlists
+  (validated at `build()` time against declared columns / primary key) to restrict which columns
+  HTTP `DISCOVER` and filter queries may access.
+- `ModelBuilder::default_sort(&str)` for deterministic `ORDER BY` when clients omit `sort=`.
+- Shared `placeholder_hint(...)` helper in `adapters::compiler` giving clear dialect-specific
+  hints on raw SQL placeholder mismatches across PostgreSQL (`$1`), MySQL/SQLite (`?`), MSSQL
+  (`@P1`), and Oracle (`:1`).
+- New security regression test suite (`crates/dbmr/tests/security_regressions.rs`).
+
+### Security
+
+- `after_find` now runs **before** `select_columns` projection so masking/gating hooks always see
+  full rows even when clients omit gating columns; `attach` (includes) also runs before projection
+  so requested relations are preserved.
+- Fixed array-scope bypass on `PATCH` when clients send explicit `null` for a nullable scoped
+  column.
+- Redacted top-level and nested dotted encrypted fields from emitted `EventSink` / Kafka events.
+- Closed dotted hidden JSON gaps: HTTP writes now strip dotted hidden keys, `is_hidden_column`
+  matches dotted parent columns (blocking `DISCOVER <parent>` with `422`), and `conceal` strips
+  dotted hidden keys from `DbValue::Text` JSON strings.
+- Guarded `warm_discovery_cache` against scoped contexts and added a generation counter to prevent
+  stale cache writes after invalidation; excluded non-discoverable encrypted column metadata from
+  `DISCOVER`.
+- Bounded recursion depth in `json_safe_parse` (`MAX_SAFE_PARSE_DEPTH = 16`).
+- Hardened CSV export (`\n` formula prefix, quoted headers) and XML export (no formula prefix,
+  strip illegal XML 1.0 control chars, sanitize tag names).
+- Enforced `rel.model.scope(ctx)?` in `check_refs`, `check_unique()` in `patch()`, and redacted
+  malformed envelope input from `encryption::decrypt` errors.
+
+### Fixed
+
+- `compile_distinct` now always excludes `NULL` in SQL so nullable columns do not misclassify
+  cardinality probes.
+- All SQL adapters now honor `GetOptions { limit: None, offset: Some(o) }`; MSSQL and Oracle `get()`
+  now honor `options.count`.
+- MSSQL and Oracle multi-row `insert_rows`/`upsert_rows` now run inside an internal transaction
+  when outside an explicit transaction; empty `unique` performs a plain insert and unique key
+  comparisons are case-insensitive.
+- `MongoAdapter::like_regex` stringifies non-null operands instead of producing an empty match-all
+  regex.
+- `Query::from_json` clamps `limit` to `MAX_PAGE_SIZE` (200), deduplicates `include`, and caps it
+  at `MAX_INCLUDES` (16).
+- `schema::compile_columns` preserves 3+ segment dotted encrypted paths via `split_once('.')`.
+
+### Documentation
+
+- Added a **Security Gotchas** section to `skills/dbmr/SKILL.md` covering `after_find` vs SQL-level
+  gates, stripping app-defined privileged columns in `before_save`, PostgreSQL `$1, $2`
+  placeholders, and using custom handlers for cross-row DB checks.
+- Documented dialect-specific placeholders on `DatabaseAdapter::query`.
+
 ## [0.0.6] - 2026-12-13
 
 ### Changed (breaking)

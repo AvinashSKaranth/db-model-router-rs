@@ -97,7 +97,7 @@ impl PostgresAdapter {
                 q.fetch_all(&mut **tx).await
             }
         };
-        res.map_err(|e| AppError::Database(format!("PostgreSQL query error: {e}")))
+        res.map_err(|e| pg_query_err(sql, params, &e))
     }
 
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64> {
@@ -111,7 +111,7 @@ impl PostgresAdapter {
             }
         };
         res.map(|r| r.rows_affected())
-            .map_err(|e| AppError::Database(format!("PostgreSQL query error: {e}")))
+            .map_err(|e| pg_query_err(sql, params, &e))
     }
 
     /// Column name → `format_type()` for `table` (cached; unknown table → empty map).
@@ -259,6 +259,12 @@ fn closed() -> AppError {
     AppError::Database("Transaction already closed".to_string())
 }
 
+fn pg_query_err(sql: &str, params: &[DbValue], e: &sqlx::Error) -> AppError {
+    let msg = e.to_string();
+    let hint = crate::adapters::compiler::placeholder_hint(D, sql, params, &msg);
+    AppError::Database(format!("PostgreSQL query error: {msg}{hint}"))
+}
+
 fn iso(dt: chrono::DateTime<chrono::Utc>) -> DbValue {
     DbValue::Text(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
@@ -327,7 +333,8 @@ impl DatabaseAdapter for PostgresAdapter {
         let limit_sql = match (options.limit, options.offset) {
             (Some(l), Some(o)) => format!(" LIMIT {l} OFFSET {o}"),
             (Some(l), None) => format!(" LIMIT {l}"),
-            _ => String::new(),
+            (None, Some(o)) => format!(" OFFSET {o}"),
+            (None, None) => String::new(),
         };
         let sql = format!(
             "SELECT * FROM {}{}{}{}",

@@ -513,14 +513,42 @@ async fn hidden_keys_inside_json_columns_and_hidden_ids_stay_hidden() {
     assert!(v.get("id").is_none());
     let (_, v) = send(&app, "GET", "/", &[], Value::Null).await;
     assert_eq!(v["data"][0]["note"], json!({"city": "X"}));
-    // The value is stored; only the server-side view shows it.
+    // HTTP writes strip dotted hidden keys (`note.ssn`).
     let full = m
         .with_hidden()
         .by_id(1, &Context::new())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(dbmr::core::types::row_to_json(&full)["note"]["ssn"], "123");
+    assert!(dbmr::core::types::row_to_json(&full)["note"]
+        .get("ssn")
+        .is_none());
+    // Server-side model writes still store it; only `with_hidden()` shows it.
+    let saved = m
+        .insert(
+            row([
+                ("name", "Carl".into()),
+                ("email", "carl@x.io".into()),
+                ("note", json!({"ssn": "123", "city": "Y"}).into()),
+            ]),
+            &Context::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(dbmr::core::types::row_to_json(&saved)["note"]
+        .get("ssn")
+        .is_none());
+    let full_carl = m
+        .with_hidden()
+        .by_id(2, &Context::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dbmr::core::types::row_to_json(&full_carl)["note"]["ssn"],
+        "123"
+    );
     // A one-row bulk summary does not carry the hidden key either.
     let (st, v) = send(
         &app,

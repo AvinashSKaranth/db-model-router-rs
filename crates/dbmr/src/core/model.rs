@@ -27,7 +27,7 @@ use crate::core::adapter::{DatabaseAdapter, NO_TX_MESSAGE};
 use crate::core::encryption::{EncryptionConfig, EncryptionMeta};
 use crate::core::error::{AppError, Result};
 use crate::core::events::EventSink;
-use crate::core::filter::{data_to_filter, FilterExpr, Operator};
+use crate::core::filter::{data_to_filter, normalize_sort, FilterExpr, Operator};
 use crate::core::hooks::{self, BulkOp, Context, ModelHooks};
 use crate::core::json::json_safe_parse;
 use crate::core::query::{apply_select, Query};
@@ -94,6 +94,14 @@ pub struct ModelOptions {
     /// Scope columns every call must carry in [`Context::scope`] (else `401 "Missing
     /// scope: <col>"`), unless the context is [`Context::system`].
     pub require_scope: Vec<String>,
+    /// Allowlist of columns exposed by `DISCOVER` / [`Model::distinct_values`].
+    /// `None` allows all non-hidden, non-encrypted columns.
+    pub discover_columns: Option<Vec<String>>,
+    /// Allowlist of columns clients may filter on over HTTP.
+    /// `None` allows all non-hidden declared columns.
+    pub filterable_columns: Option<Vec<String>>,
+    /// Default `ORDER BY` applied when a query omits `sort`.
+    pub default_sort: Vec<crate::core::types::SortKey>,
 }
 
 /// How a related model is attached by `Query::include`.
@@ -283,6 +291,30 @@ impl ModelBuilder {
         self
     }
 
+    /// Restrict `DISCOVER` and [`Model::distinct_values`] to the given columns.
+    #[must_use]
+    pub fn discover_columns<I: IntoIterator<Item = S>, S: Into<String>>(mut self, cols: I) -> Self {
+        self.options.discover_columns = Some(cols.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Restrict HTTP filter queries (`?col=...`) to the given columns.
+    #[must_use]
+    pub fn filterable_columns<I: IntoIterator<Item = S>, S: Into<String>>(
+        mut self,
+        cols: I,
+    ) -> Self {
+        self.options.filterable_columns = Some(cols.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Default sort order applied when a query specifies no `sort` (e.g. `"-id"`, `"-created_at,name"`).
+    #[must_use]
+    pub fn default_sort(mut self, sort: &str) -> Self {
+        self.options.default_sort = normalize_sort(&Value::String(sort.to_string()));
+        self
+    }
+
     /// Emit change events (e.g. `dbmr_kafka::KafkaProducer`).
     #[must_use]
     pub fn events(mut self, sink: Arc<dyn EventSink>) -> Self {
@@ -349,6 +381,32 @@ impl ModelBuilder {
         }
         if let Some(c) = self.options.search_columns.iter().find(|c| !known(c)) {
             return Err(undeclared(&self.table, "search", c));
+        }
+        if let Some(c) = self
+            .options
+            .discover_columns
+            .iter()
+            .flatten()
+            .find(|c| !known(c))
+        {
+            return Err(undeclared(&self.table, "discover", c));
+        }
+        if let Some(c) = self
+            .options
+            .filterable_columns
+            .iter()
+            .flatten()
+            .find(|c| !known(c))
+        {
+            return Err(undeclared(&self.table, "filterable", c));
+        }
+        if let Some(s) = self
+            .options
+            .default_sort
+            .iter()
+            .find(|s| !known(&s.column.to_string()))
+        {
+            return Err(undeclared(&self.table, "default_sort", &s.column));
         }
         let rules = self
             .structure
@@ -613,38 +671,118 @@ impl Model {
                     .iter_mut()
                     .find(|(k, _)| k.trim().eq_ignore_ascii_case(parent))
                     .map(|(_, v)| v);
-                if let Some(DbValue::Json(json)) = slot {
-                    let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
-                        o.keys()
-                            .find(|k| k.trim().eq_ignore_ascii_case(want))
-                            .cloned()
-                    };
-                    let mut cur = Some(json);
-                    for dir in dirs {
-                        cur = cur.and_then(|v| {
-                            let o = v.as_object_mut()?;
-                            let k = key_of(o, dir)?;
-                            o.get_mut(&k)
-                        });
-                    }
-                    if let Some(o) = cur.and_then(Value::as_object_mut) {
-                        if let Some(k) = key_of(o, leaf) {
-                            o.shift_remove(&k);
+                if let Some(slot) = slot {
+                    let remove_nested = |json: &mut Value| {
+                        let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
+                            o.keys()
+                                .find(|k| k.trim().eq_ignore_ascii_case(want))
+                                .cloned()
+                        };
+                        let mut cur = Some(json);
+                        for dir in dirs {
+                            cur = cur.and_then(|v| {
+                                let o = v.as_object_mut()?;
+                                let k = key_of(o, dir)?;
+                                o.get_mut(&k)
+                            });
                         }
+                        if let Some(o) = cur.and_then(Value::as_object_mut) {
+                            if let Some(k) = key_of(o, leaf) {
+                                o.shift_remove(&k);
+                            }
+                        }
+                    };
+                    match slot {
+                        DbValue::Json(json) => remove_nested(json),
+                        DbValue::Text(s) => {
+                            if let Ok(mut json) = serde_json::from_str::<Value>(s) {
+                                if json.is_object() {
+                                    remove_nested(&mut json);
+                                    if let Ok(serialized) = serde_json::to_string(&json) {
+                                        *s = serialized;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
     }
 
+    /// Strip encrypted columns (and dotted encrypted JSON paths) before emitting events.
+    fn redact_encrypted(&self, row: &mut RowMap) {
+        if self.inner.enc_meta.is_empty() {
+            return;
+        }
+        let full_cols: Vec<String> = self
+            .inner
+            .enc_meta
+            .columns
+            .iter()
+            .map(|(c, _)| c.trim().to_lowercase())
+            .collect();
+        row.retain(|k, _| !full_cols.contains(&k.trim().to_lowercase()));
+        for (parent, key, _) in &self.inner.enc_meta.json_keys {
+            let parent_lower = parent.trim().to_lowercase();
+            let slot = row
+                .iter_mut()
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case(&parent_lower))
+                .map(|(_, v)| v);
+            let Some(slot) = slot else { continue };
+            let Some((leaf, dirs)) = key.split_last() else {
+                continue;
+            };
+            let remove_nested = |json: &mut Value| {
+                let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
+                    o.keys()
+                        .find(|k| k.trim().eq_ignore_ascii_case(want))
+                        .cloned()
+                };
+                let mut cur = Some(json);
+                for dir in dirs {
+                    cur = cur.and_then(|v| {
+                        let o = v.as_object_mut()?;
+                        let k = key_of(o, dir)?;
+                        o.get_mut(&k)
+                    });
+                }
+                if let Some(o) = cur.and_then(Value::as_object_mut) {
+                    if let Some(k) = key_of(o, leaf) {
+                        o.shift_remove(&k);
+                    }
+                }
+            };
+            match slot {
+                DbValue::Json(json) => remove_nested(json),
+                DbValue::Text(s) => {
+                    if let Ok(mut json) = serde_json::from_str::<Value>(s) {
+                        if json.is_object() {
+                            remove_nested(&mut json);
+                            if let Ok(serialized) = serde_json::to_string(&json) {
+                                *s = serialized;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Whether `col` is hidden from clients (trimmed, case-insensitive).
+    /// Also returns `true` when `col` is the parent column of a dotted hidden entry (e.g. `profile.ssn`).
     #[must_use]
     pub fn is_hidden_column(&self, col: &str) -> bool {
-        self.inner
-            .options
-            .hidden
-            .iter()
-            .any(|h| h.trim().eq_ignore_ascii_case(col.trim()))
+        let want = col.trim();
+        self.inner.options.hidden.iter().any(|h| {
+            let h = h.trim();
+            h.eq_ignore_ascii_case(want)
+                || h.split('.')
+                    .next()
+                    .is_some_and(|p| p.trim().eq_ignore_ascii_case(want))
+        })
     }
 
     /// App-side timestamps: `created` also stamps the created-at column.
@@ -1012,7 +1150,9 @@ impl Model {
         let mut rec = self.after(rec, op, ctx).await?;
         self.shape(&mut rec);
         self.conceal(&mut rec);
-        self.emit(event, row_to_json(&rec));
+        let mut event_row = rec.clone();
+        self.redact_encrypted(&mut event_row);
+        self.emit(event, row_to_json(&event_row));
         Ok(rec)
     }
 
@@ -1177,6 +1317,7 @@ impl Model {
         let (rows, mut plain) = self.prepare(rows, op, true, ctx).await?;
         for r in &mut plain {
             self.conceal(r);
+            self.redact_encrypted(r);
         }
         let scope = self.scope(ctx)?;
         let summary = if self.guarded(op, &scope) {
@@ -1338,6 +1479,8 @@ impl Model {
                 "Primary key is required for patch".to_string(),
             ));
         }
+        self.check_unique(std::slice::from_ref(&data), false, true)
+            .await?;
         self.check_refs(std::slice::from_ref(&data), false, ctx)
             .await?;
         if let Some(vc) = self.version_col() {
@@ -1546,6 +1689,40 @@ impl Model {
         Ok(Some(rec))
     }
 
+    async fn after_find_one_with_select(
+        &self,
+        rec: RowMap,
+        select_columns: Option<&[String]>,
+        include: &[String],
+        ctx: &Context,
+    ) -> Result<Option<RowMap>> {
+        let mut rec = match &self.inner.hooks.after_find {
+            None => rec,
+            Some(h) => {
+                let mut out = h(vec![rec.clone()], ctx.clone()).await?;
+                if out.is_empty() {
+                    rec
+                } else {
+                    out.swap_remove(0)
+                }
+            }
+        };
+        let mut rows = vec![rec];
+        self.attach(&mut rows, include, ctx).await?;
+        rec = rows.swap_remove(0);
+        if let Some(cols) = select_columns.filter(|c| !c.is_empty()) {
+            let mut keep = cols.to_vec();
+            for inc in include {
+                if !keep.contains(inc) {
+                    keep.push(inc.clone());
+                }
+            }
+            rec = apply_select(rec, &keep);
+        }
+        self.conceal(&mut rec);
+        Ok(Some(rec))
+    }
+
     /// Attach `include`d relations to `rows` (one query per relation).
     /// Declared unique keys behave the same on every adapter: an insert repeating the key
     /// of a stored row (soft-deleted ones included) or of an earlier row in the batch is
@@ -1670,11 +1847,14 @@ impl Model {
                 row.insert(CompactString::new(c), DbValue::from(v.clone()));
                 continue;
             };
-            let cur = row.get(c.as_str()).filter(|x| !x.is_null());
+            let cur = row.get(c.as_str());
             if partial && cur.is_none() {
                 continue;
             }
-            if !cur.is_some_and(|x| list.iter().any(|j| text(j) == x.to_string())) {
+            if !cur
+                .filter(|x| !x.is_null())
+                .is_some_and(|x| list.iter().any(|j| text(j) == x.to_string()))
+            {
                 return Err(AppError::UnprocessableEntity(format!(
                     "{at}The {c} is outside the scope."
                 )));
@@ -1785,7 +1965,7 @@ impl Model {
             if rel.kind != RelationKind::BelongsTo {
                 continue;
             }
-            let scope = rel.model.scope_filter(ctx);
+            let scope = rel.model.scope(ctx)?;
             if scope.is_empty() {
                 continue;
             }
@@ -1879,6 +2059,14 @@ impl Model {
         Ok(())
     }
 
+    fn effective_sort<'a>(&'a self, q: &'a Query) -> &'a [crate::core::types::SortKey] {
+        if q.sort.is_empty() {
+            &self.inner.options.default_sort
+        } else {
+            &q.sort
+        }
+    }
+
     async fn finish_rows(
         &self,
         mut rows: Vec<RowMap>,
@@ -1889,11 +2077,20 @@ impl Model {
             self.decode(r)?;
             self.shape(r);
         }
-        if let Some(cols) = q.select_columns.as_deref().filter(|c| !c.is_empty()) {
-            rows = rows.into_iter().map(|r| apply_select(r, cols)).collect();
-        }
+        // Run `after_find` before `select_columns` projection so masking/gating hooks
+        // always see full rows even when the client omits gating columns via `select_columns`.
+        // Attach includes before projection so FK/PK columns remain available to `attach`.
         let mut rows = hooks::run(self.inner.hooks.after_find.as_ref(), rows, ctx).await?;
         self.attach(&mut rows, &q.include, ctx).await?;
+        if let Some(cols) = q.select_columns.as_deref().filter(|c| !c.is_empty()) {
+            let mut keep = cols.to_vec();
+            for inc in &q.include {
+                if !keep.contains(inc) {
+                    keep.push(inc.clone());
+                }
+            }
+            rows = rows.into_iter().map(|r| apply_select(r, &keep)).collect();
+        }
         for r in &mut rows {
             self.conceal(r);
         }
@@ -1975,7 +2172,7 @@ impl Model {
             .get(
                 self.table_name(),
                 &filter,
-                &q.sort,
+                self.effective_sort(&q),
                 self.safe_delete(),
                 GetOptions {
                     count: need_count,
@@ -2005,7 +2202,7 @@ impl Model {
             .get(
                 self.table_name(),
                 &filter,
-                &q.sort,
+                self.effective_sort(&q),
                 self.safe_delete(),
                 GetOptions {
                     count: false,
@@ -2018,10 +2215,8 @@ impl Model {
             return Ok(None);
         };
         self.decode(&mut rec)?;
-        if let Some(cols) = q.select_columns.as_deref().filter(|c| !c.is_empty()) {
-            rec = apply_select(rec, cols);
-        }
-        self.after_find_one_with(rec, &q.include, ctx).await
+        self.after_find_one_with_select(rec, q.select_columns.as_deref(), &q.include, ctx)
+            .await
     }
 
     /// One page: `page` (0-based, default 0) of `size` rows (default 30, 1..=200).
@@ -2038,7 +2233,7 @@ impl Model {
             .list(
                 self.table_name(),
                 &filter,
-                &q.sort,
+                self.effective_sort(&q),
                 self.safe_delete(),
                 page,
                 size,
@@ -2086,6 +2281,28 @@ impl Model {
                 .any(|(parent, _, _)| parent.trim().eq_ignore_ascii_case(col))
     }
 
+    /// Whether `col` is allowed by `discover_columns` (always `true` when no allowlist is set).
+    #[must_use]
+    pub fn is_discoverable_column(&self, col: &str) -> bool {
+        match &self.inner.options.discover_columns {
+            None => true,
+            Some(allowed) => allowed
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(col.trim())),
+        }
+    }
+
+    /// Whether `col` is allowed by `filterable_columns` (always `true` when no allowlist is set).
+    #[must_use]
+    pub fn is_filterable_column(&self, col: &str) -> bool {
+        match &self.inner.options.filterable_columns {
+            None => true,
+            Some(allowed) => allowed
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(col.trim())),
+        }
+    }
+
     /// Distinct values for a column, scoped by `ctx.scope` and excluding soft-deleted rows.
     /// If `search` is provided, filters for values containing the substring.
     ///
@@ -2113,11 +2330,9 @@ impl Model {
         limit: usize,
         ctx: &Context,
     ) -> Result<Vec<DbValue>> {
-        if self
-            .hidden_columns()
-            .iter()
-            .any(|h| h.trim().eq_ignore_ascii_case(column.trim()))
+        if self.is_hidden_column(column)
             || self.is_encrypted_column(column)
+            || !self.is_discoverable_column(column)
         {
             return Err(AppError::UnprocessableEntity(
                 "Invalid filter Inputs".into(),

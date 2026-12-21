@@ -20,6 +20,7 @@ use serde_json::Value;
 /// Default and maximum page size for `list`.
 pub const DEFAULT_PAGE_SIZE: u64 = 30;
 pub const MAX_PAGE_SIZE: u64 = 200;
+pub const MAX_INCLUDES: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Query {
@@ -183,7 +184,7 @@ impl Query {
                 };
             }
             if let Some(v) = map.remove("include") {
-                q.include = match v {
+                let raw: Vec<String> = match v {
                     Value::String(s) => s
                         .split(',')
                         .map(str::trim)
@@ -193,10 +194,22 @@ impl Query {
                     Value::Array(a) => a
                         .iter()
                         .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .collect(),
                     _ => Vec::new(),
                 };
+                let mut seen = Vec::with_capacity(raw.len());
+                for name in raw {
+                    if !seen.contains(&name) {
+                        seen.push(name);
+                    }
+                    if seen.len() >= MAX_INCLUDES {
+                        break;
+                    }
+                }
+                q.include = seen;
             }
             if let Some(v) = map.remove("sort") {
                 q.sort = normalize_sort(&v);
@@ -213,7 +226,9 @@ impl Query {
                 q.size = Some(n.min(MAX_PAGE_SIZE));
             }
             if let Some(v) = &limit {
-                q.limit = parse_int(v).filter(|n| *n >= 1).map(|n| n as u64);
+                q.limit = parse_int(v)
+                    .filter(|n| *n >= 1)
+                    .map(|n| (n as u64).min(MAX_PAGE_SIZE));
             }
             if let Some(v) = map.remove("count") {
                 q.count = Some(truthy(&v));

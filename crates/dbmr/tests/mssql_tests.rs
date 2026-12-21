@@ -364,9 +364,13 @@ async fn cov_mssql_binds_paging_upsert_and_errors() {
         .await
         .unwrap();
     assert_eq!(s.rows, 1);
-    // Default key `id`: only key columns present means nothing to update.
+    // Explicit key `id`: only key columns present means nothing to update.
     let s = a
-        .upsert_rows(t, &[dbmr::core::types::row([("id", DbValue::Int(1))])], &[])
+        .upsert_rows(
+            t,
+            &[dbmr::core::types::row([("id", DbValue::Int(1))])],
+            &[vec!["id".to_string()]],
+        )
         .await
         .unwrap();
     assert_eq!(s.rows, 1);
