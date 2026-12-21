@@ -70,6 +70,12 @@ fn query_err(e: &tiberius::error::Error) -> AppError {
     AppError::Database(format!("MSSQL query error: {e}"))
 }
 
+fn query_err_with_hint(sql: &str, params: &[DbValue], e: &tiberius::error::Error) -> AppError {
+    let msg = e.to_string();
+    let hint = crate::adapters::compiler::placeholder_hint(SqlDialect::Mssql, sql, params, &msg);
+    AppError::Database(format!("MSSQL query error: {msg}{hint}"))
+}
+
 fn closed() -> AppError {
     AppError::Database("Transaction already closed".to_string())
 }
@@ -188,7 +194,7 @@ impl MssqlAdapter {
                 .ok_or_else(closed)?;
             return op(client, sql, params, affected)
                 .await
-                .map_err(|e| query_err(&e));
+                .map_err(|e| query_err_with_hint(sql, params, &e));
         }
         let mut slot = self.acquire().await?;
         let client = slot.as_mut().ok_or_else(closed)?;
@@ -196,7 +202,7 @@ impl MssqlAdapter {
         if let Err(tiberius::error::Error::Io { .. }) = &res {
             *slot = None; // broken: reconnect on next use
         }
-        res.map_err(|e| query_err(&e))
+        res.map_err(|e| query_err_with_hint(sql, params, &e))
     }
 
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64> {
@@ -333,7 +339,20 @@ impl DatabaseAdapter for MssqlAdapter {
                     order_clause
                 )
             }
-            (None, _) => {
+            (None, Some(o)) => {
+                let order_clause = if sort.is_empty() {
+                    " ORDER BY (SELECT NULL)".to_string()
+                } else {
+                    compile_order_by(dialect, sort)
+                };
+                format!(
+                    "SELECT * FROM {}{}{} OFFSET {o} ROWS",
+                    dialect.quote_identifier(table),
+                    where_comp.clause,
+                    order_clause
+                )
+            }
+            (None, None) => {
                 let order_clause = compile_order_by(dialect, sort);
                 format!(
                     "SELECT * FROM {}{}{}",
@@ -345,7 +364,11 @@ impl DatabaseAdapter for MssqlAdapter {
         };
 
         let rows = self.query(&q_str, &where_comp.params).await?;
-        let count = rows.len() as u64;
+        let count = if options.count {
+            self.count(table, filter, safe_delete).await?
+        } else {
+            rows.len() as u64
+        };
         Ok(FindResult { data: rows, count })
     }
 
@@ -407,6 +430,24 @@ impl DatabaseAdapter for MssqlAdapter {
                 record: None,
             });
         }
+        if self.tx.is_none() && data.len() > 1 {
+            let tx = self.begin_tx().await?;
+            match tx
+                .clone()
+                .as_adapter()
+                .insert_rows(table, data, _unique)
+                .await
+            {
+                Ok(s) => {
+                    tx.commit().await?;
+                    return Ok(s);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
 
         let dialect = SqlDialect::Mssql;
         let mut last_id = None;
@@ -465,10 +506,27 @@ impl DatabaseAdapter for MssqlAdapter {
             });
         }
 
-        let unique_cols = unique
-            .first()
-            .cloned()
-            .unwrap_or_else(|| vec!["id".to_string()]);
+        let Some(unique_cols) = unique.first().filter(|u| !u.is_empty()) else {
+            return self.insert_rows(table, data, unique).await;
+        };
+        if self.tx.is_none() {
+            let tx = self.begin_tx().await?;
+            match tx
+                .clone()
+                .as_adapter()
+                .upsert_rows(table, data, unique)
+                .await
+            {
+                Ok(s) => {
+                    tx.commit().await?;
+                    return Ok(s);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
         let dialect = SqlDialect::Mssql;
         // IDENTITY columns can never be updated (error 8102), so leave them out of SET.
         let identity: Vec<String> = self
@@ -511,7 +569,9 @@ impl DatabaseAdapter for MssqlAdapter {
                 let non_key_pairs: Vec<(&CompactString, &DbValue)> = row
                     .iter()
                     .filter(|(k, _)| {
-                        !unique_cols.contains(&k.to_string())
+                        !unique_cols
+                            .iter()
+                            .any(|u| u.eq_ignore_ascii_case(k.as_str()))
                             && !identity.contains(&k.as_str().to_lowercase())
                     })
                     .collect();

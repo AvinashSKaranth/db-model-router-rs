@@ -111,6 +111,7 @@ pub struct ModelRouterState {
     pub options: RouterOptions,
     pub discovery_cache: tokio::sync::RwLock<Option<DiscoveryCache>>,
     warm_lock: tokio::sync::Mutex<()>,
+    cache_gen: std::sync::atomic::AtomicU64,
 }
 
 /// Build discovery metadata and cache entry from a probed column's distinct values.
@@ -175,7 +176,9 @@ fn discoverable_columns(model: &Model, hidden_lower: &[String]) -> Vec<(String, 
         .structure()
         .iter()
         .filter(|(col, _)| {
-            !hidden_lower.contains(&col.trim().to_lowercase()) && !model.is_encrypted_column(col)
+            !hidden_lower.contains(&col.trim().to_lowercase())
+                && !model.is_encrypted_column(col)
+                && model.is_discoverable_column(col)
         })
         .map(|(c, t)| (c.clone(), t.clone()))
         .collect();
@@ -183,6 +186,7 @@ fn discoverable_columns(model: &Model, hidden_lower: &[String]) -> Vec<(String, 
     if !model.structure().contains_key(pk)
         && !hidden_lower.contains(&pk.trim().to_lowercase())
         && !model.is_encrypted_column(pk)
+        && model.is_discoverable_column(pk)
     {
         cols.insert(0, (pk.to_string(), column_type(model, pk)));
     }
@@ -197,11 +201,14 @@ impl ModelRouterState {
             options,
             discovery_cache: tokio::sync::RwLock::new(None),
             warm_lock: tokio::sync::Mutex::new(()),
+            cache_gen: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Invalidate the in-memory discovery cache.
     pub async fn invalidate_discovery_cache(&self) {
+        self.cache_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut cache = self.discovery_cache.write().await;
         *cache = None;
     }
@@ -209,9 +216,13 @@ impl ModelRouterState {
     /// Pre-warm or refresh the in-memory discovery cache.
     pub async fn warm_discovery_cache(&self, ctx: &Context) -> Result<(), AppError> {
         let model = &self.model;
-        if !model.options().require_scope.is_empty() || model.has_before_find() {
+        if !model.options().require_scope.is_empty()
+            || model.has_before_find()
+            || !ctx.scope.is_empty()
+        {
             return Ok(());
         }
+        let gen_before = self.cache_gen.load(std::sync::atomic::Ordering::SeqCst);
 
         let hidden_lower: Vec<String> = model
             .hidden_columns()
@@ -233,7 +244,9 @@ impl ModelRouterState {
         }
 
         for (col, col_type) in model.structure() {
-            if !hidden_lower.contains(&col.trim().to_lowercase()) && model.is_encrypted_column(col)
+            if !hidden_lower.contains(&col.trim().to_lowercase())
+                && model.is_encrypted_column(col)
+                && model.is_discoverable_column(col)
             {
                 col_metas.push(encrypted_column_meta(col, col_type));
             }
@@ -244,13 +257,18 @@ impl ModelRouterState {
             "columns": col_metas
         });
 
-        let mut cache = self.discovery_cache.write().await;
-        *cache = Some(DiscoveryCache {
-            table: model.table_name().to_string(),
-            columns: cached_cols,
-            full_response: full_resp,
-            created_at: std::time::Instant::now(),
-        });
+        // Skip writing if an invalidation occurred while querying.
+        if self.cache_gen.load(std::sync::atomic::Ordering::SeqCst) == gen_before {
+            let mut cache = self.discovery_cache.write().await;
+            if self.cache_gen.load(std::sync::atomic::Ordering::SeqCst) == gen_before {
+                *cache = Some(DiscoveryCache {
+                    table: model.table_name().to_string(),
+                    columns: cached_cols,
+                    full_response: full_resp,
+                    created_at: std::time::Instant::now(),
+                });
+            }
+        }
 
         Ok(())
     }
@@ -751,6 +769,35 @@ fn strip_hidden_normalized(v: &mut Value, hidden: &[String]) {
             .for_each(|x| strip_hidden_normalized(x, hidden)),
         Value::Object(o) => {
             o.retain(|k, _| !hidden.contains(&k.trim().to_lowercase()));
+            for path in hidden.iter().filter(|n| n.contains('.')) {
+                let mut parts = path.split('.');
+                let parent = parts.next().unwrap_or_default().trim();
+                let rest: Vec<&str> = parts.map(str::trim).collect();
+                let Some((leaf, dirs)) = rest.split_last() else {
+                    continue;
+                };
+                let key_of = |m: &serde_json::Map<String, Value>, want: &str| {
+                    m.keys()
+                        .find(|k| k.trim().eq_ignore_ascii_case(want))
+                        .cloned()
+                };
+                let Some(parent_key) = key_of(o, parent) else {
+                    continue;
+                };
+                let mut cur = o.get_mut(&parent_key);
+                for dir in dirs {
+                    cur = cur.and_then(|val| {
+                        let m = val.as_object_mut()?;
+                        let k = key_of(m, dir)?;
+                        m.get_mut(&k)
+                    });
+                }
+                if let Some(m) = cur.and_then(Value::as_object_mut) {
+                    if let Some(k) = key_of(m, leaf) {
+                        m.shift_remove(&k);
+                    }
+                }
+            }
             if let Some(d) = o.get_mut("data").filter(|d| d.is_array()) {
                 strip_hidden_normalized(d, hidden);
             }
@@ -793,6 +840,14 @@ fn read_query(st: &ModelRouterState, payload: &Value) -> Result<(Query, Option<S
         .chain(q.sort.iter().map(|s| s.column.as_str()))
         .chain(q.select_columns.iter().flatten().map(String::as_str));
     check_client_columns(st, cols)?;
+    if q.filter
+        .groups
+        .iter()
+        .flatten()
+        .any(|c| !st.model.is_filterable_column(c.column.as_str()))
+    {
+        return Err(invalid_filter());
+    }
     if q.search.as_deref().is_some_and(|s| !s.is_empty()) {
         check_client_columns(
             st,
@@ -808,7 +863,15 @@ fn read_query(st: &ModelRouterState, payload: &Value) -> Result<(Query, Option<S
 /// Delete criteria must not filter on hidden columns either (row counts would leak them).
 fn check_delete_criteria(st: &ModelRouterState, criteria: &Value) -> Result<(), Response> {
     let f = data_to_filter(criteria, st.model.pk()).map_err(|e| error_response(&e))?;
-    check_client_columns(st, f.groups.iter().flatten().map(|c| c.column.as_str()))
+    check_client_columns(st, f.groups.iter().flatten().map(|c| c.column.as_str()))?;
+    if f.groups
+        .iter()
+        .flatten()
+        .any(|c| !st.model.is_filterable_column(c.column.as_str()))
+    {
+        return Err(invalid_filter());
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ handlers
@@ -892,9 +955,12 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
         }
     }
 
-    // Ensure hidden or encrypted column access is rejected with 422 before checking cache
+    // Ensure hidden, encrypted, or non-discoverable column access is rejected with 422 before checking cache
     if let Some(ref col) = target_col {
-        if hidden_lower.contains(&col.trim().to_lowercase()) || model.is_encrypted_column(col) {
+        if model.is_hidden_column(col)
+            || model.is_encrypted_column(col)
+            || !model.is_discoverable_column(col)
+        {
             return Err(invalid_filter());
         }
         if !is_known_col(col) {
@@ -1100,7 +1166,10 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
         col_metas.push(meta);
     }
     for (col, col_type) in model.structure() {
-        if !hidden_lower.contains(&col.trim().to_lowercase()) && model.is_encrypted_column(col) {
+        if !hidden_lower.contains(&col.trim().to_lowercase())
+            && model.is_encrypted_column(col)
+            && model.is_discoverable_column(col)
+        {
             col_metas.push(encrypted_column_meta(col, col_type));
         }
     }

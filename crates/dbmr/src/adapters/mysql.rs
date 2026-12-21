@@ -99,7 +99,11 @@ impl MySqlAdapter {
                 q.fetch_all(&mut **tx).await
             }
         };
-        res.map_err(|e| AppError::Database(format!("MySQL {what} error: {e}")))
+        res.map_err(|e| {
+            let msg = e.to_string();
+            let hint = crate::adapters::compiler::placeholder_hint(D, sql, params, &msg);
+            AppError::Database(format!("MySQL {what} error: {msg}{hint}"))
+        })
     }
 
     /// `rows_affected` counts rows *matched*, not changed: sqlx sets CLIENT_FOUND_ROWS.
@@ -113,7 +117,11 @@ impl MySqlAdapter {
                 q.execute(&mut **tx).await
             }
         };
-        res.map_err(|e| AppError::Database(format!("MySQL {what} error: {e}")))
+        res.map_err(|e| {
+            let msg = e.to_string();
+            let hint = crate::adapters::compiler::placeholder_hint(D, sql, params, &msg);
+            AppError::Database(format!("MySQL {what} error: {msg}{hint}"))
+        })
     }
 
     /// DATETIME/TIMESTAMP columns of `table` (cached; unknown table → empty).
@@ -310,7 +318,8 @@ impl DatabaseAdapter for MySqlAdapter {
         let limit_sql = match (options.limit, options.offset) {
             (Some(l), Some(o)) => format!(" LIMIT {l} OFFSET {o}"),
             (Some(l), None) => format!(" LIMIT {l}"),
-            _ => String::new(),
+            (None, Some(o)) => format!(" LIMIT 18446744073709551615 OFFSET {o}"),
+            (None, None) => String::new(),
         };
         let sql = format!(
             "SELECT * FROM {}{}{}{}",

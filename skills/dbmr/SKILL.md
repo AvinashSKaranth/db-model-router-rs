@@ -30,6 +30,13 @@ Library only. **No migrations, no CLI. The app creates its tables.**
 4. Write the auth middleware that inserts `CurrentUser` and `Scope`; layer it over the routes.
 5. Test with `tower::ServiceExt::oneshot` (see `references/examples.md` §23).
 
+## Security Gotchas
+
+- **`after_find` is NOT a SQL-level gate.** `DISCOVER /resources` and filter queries (`?body=prefix%`) run in SQL before `after_find` runs. For sensitive columns, enforce access with `Scope` / `before_find` / `.hidden([...])`, or restrict HTTP exposure with `.discover_columns([...])` and `.filterable_columns([...])`. (`after_find` does run *before* `select_columns` projection so masking hooks see full rows.)
+- **Strip app-defined privileged columns in `before_save`.** `dbmr` automatically protects managed `safe_delete`, `version`, and timestamp columns plus scalar `Scope` values on insert, but your `before_save` hook should strip any app-specific privileged or immutable fields (e.g. `status`, role flags, or owner FKs on update).
+- **PostgreSQL raw SQL requires `$1, $2`, never `?`.** `adapter.query(...)` passes SQL directly to the database driver without rewriting placeholders.
+- **Cross-row checks belong in a custom handler, not `ModelHooks`.** Hook `Context` carries no database handle; write a custom Axum handler (or use `model.with_tx(&tx)`) whenever validation needs to read another table or parent row.
+
 ## Scoped resource
 
 Start from the compiled [quickstart](../../crates/dbmr/examples/quickstart.rs). It
@@ -114,7 +121,8 @@ Cargo: `dbmr = "0.0.1"` (or `dbmr = { version = "0.0.1", features = ["postgres"]
 | 21 | Oracle: unquoted (upper-case) identifiers. Kafka: feature `kafka`, use `dbmr::kafka`. |
 | 22 | Declare every column with a type rule: values then read the same on every database (`"9"` → 9, booleans `true`/`false`, unset → `null`, keys in declared order). Declared `.unique([...])` keys are checked on insert everywhere: 409 `Duplicate value for unique key (..).` Upsert on a unique key also needs the DB `UNIQUE` constraint. |
 | 23 | Auth middleware: read headers via `let h = req.headers();`. A closure capturing `&req` across `.await` makes the future `!Send` and `from_fn` fails with a long `Service<Request>` error. |
-| 24 | Column discovery & autocomplete use custom HTTP method `DISCOVER /resources` (never on item routes `/{id}` or `/{col}` -> 405). Cardinality $\le 50 \to$ `mode: "fixed"` enum, $> 50 \to$ `mode: "searchable"` (requires $\ge 3$ search chars). Pre-warmed & cached in-memory on start ($\le 100$ columns). Hidden columns $\to$ 422. `OPTIONS` returns allowed methods + `Allow` header. |
+| 24 | Column discovery & autocomplete use custom HTTP method `DISCOVER /resources` (never on item routes `/{id}` or `/{col}` -> 405). Cardinality $\le 50 \to$ `mode: "fixed"` enum, $> 50 \to$ `mode: "searchable"` (requires $\ge 3$ search chars). Pre-warmed & cached in-memory on start ($\le 100$ columns). Hidden/non-discoverable columns $\to$ 422. `OPTIONS` returns allowed methods + `Allow` header. |
+| 25 | Use `.default_sort("-id")` on `Model::builder` for deterministic list/find pagination when clients omit `sort=`. Use `.discover_columns([...])` / `.filterable_columns([...])` to allowlist which columns HTTP `DISCOVER` and `?col=...` filters may touch. |
 
 ## References (read the one you need)
 

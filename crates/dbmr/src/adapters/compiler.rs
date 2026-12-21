@@ -364,6 +364,47 @@ pub fn compile_order_by(dialect: SqlDialect, sort: &[SortKey]) -> String {
     format!(" ORDER BY {}", parts.join(", "))
 }
 
+/// Returns a short dialect-specific hint when a failed raw SQL query likely used the
+/// wrong placeholder style (e.g. `?` on PostgreSQL instead of `$1, $2`).
+#[must_use]
+pub fn placeholder_hint(
+    dialect: SqlDialect,
+    sql: &str,
+    params: &[DbValue],
+    msg: &str,
+) -> &'static str {
+    if params.is_empty() {
+        return "";
+    }
+    let lower = msg.to_lowercase();
+    let looks_like_syntax = lower.contains("syntax")
+        || lower.contains("placeholder")
+        || lower.contains("bind")
+        || lower.contains("parameter")
+        || lower.contains("incorrect")
+        || lower.contains("near");
+    if !looks_like_syntax {
+        return "";
+    }
+    match dialect {
+        SqlDialect::Postgres if sql.contains('?') => {
+            " (hint: PostgreSQL uses $1, $2, ... placeholders, not ?)"
+        }
+        SqlDialect::Mysql | SqlDialect::Sqlite
+            if sql.contains("$1") || sql.contains("@p1") || sql.contains("@P1") =>
+        {
+            " (hint: use ? placeholders for this adapter)"
+        }
+        SqlDialect::Mssql if sql.contains('?') || sql.contains("$1") => {
+            " (hint: MSSQL uses @P1, @P2, ... placeholders)"
+        }
+        SqlDialect::Oracle if sql.contains('?') || sql.contains("$1") => {
+            " (hint: Oracle uses :1, :2, ... placeholders)"
+        }
+        _ => "",
+    }
+}
+
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn compile_distinct(
@@ -379,6 +420,13 @@ pub fn compile_distinct(
     let tbl = dialect.quote_identifier(table);
     let col = dialect.quote_identifier(column);
     let mut where_comp = compile_where_typed(dialect, filter, safe_delete, 0, types);
+
+    // Always exclude NULLs in SQL so NULLs do not consume slots of the cardinality probe limit.
+    let not_null = format!("{col} IS NOT NULL");
+    where_comp.clause = match where_comp.clause.strip_prefix(" WHERE ") {
+        Some(existing) => format!(" WHERE ({existing}) AND {not_null}"),
+        None => format!(" WHERE {not_null}"),
+    };
 
     if let Some(s) = search.filter(|s| !s.is_empty()) {
         let mut escaped = s.replace('!', "!!").replace('%', "!%").replace('_', "!_");
@@ -602,7 +650,7 @@ mod tests {
         let (sql, params) = search(SqlDialect::Postgres, &filter);
         assert_eq!(params.len(), 3);
         assert!(
-            sql.contains(") OR (") && sql.contains(")) AND CAST("),
+            sql.contains(") OR (") && sql.contains("AND \"name\" IS NOT NULL) AND CAST("),
             "{sql}"
         );
         assert!(sql.contains("ILIKE $3 ESCAPE '!'"), "{sql}");

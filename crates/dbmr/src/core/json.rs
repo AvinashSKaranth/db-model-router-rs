@@ -2,8 +2,19 @@ use serde_json::Value;
 
 /// Parses JSON strings only if they represent objects (`{...}`) or arrays (`[...]`).
 /// Plain scalars (`"12345"`, `"true"`, `"null"`, `"hello"`) are returned as strings.
+/// Stops recursing past a bounded depth so deeply nested stringified JSON cannot
+/// overflow the stack.
 #[must_use]
 pub fn json_safe_parse(val: &Value) -> Value {
+    json_safe_parse_depth(val, 0)
+}
+
+const MAX_SAFE_PARSE_DEPTH: usize = 16;
+
+fn json_safe_parse_depth(val: &Value, depth: usize) -> Value {
+    if depth >= MAX_SAFE_PARSE_DEPTH {
+        return val.clone();
+    }
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -11,16 +22,20 @@ pub fn json_safe_parse(val: &Value) -> Value {
                 || (trimmed.starts_with('[') && trimmed.ends_with(']'))
             {
                 if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                    return json_safe_parse(&parsed);
+                    return json_safe_parse_depth(&parsed, depth + 1);
                 }
             }
             Value::String(s.clone())
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(json_safe_parse).collect()),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| json_safe_parse_depth(v, depth + 1))
+                .collect(),
+        ),
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                out.insert(k.clone(), json_safe_parse(v));
+                out.insert(k.clone(), json_safe_parse_depth(v, depth + 1));
             }
             Value::Object(out)
         }

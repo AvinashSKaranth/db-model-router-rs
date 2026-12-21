@@ -71,6 +71,7 @@ pub fn model_from_meta(
             auto_created_at: meta.option.created_at.clone(),
             auto_modified_at: meta.option.modified_at.clone(),
             require_scope: meta.option.require_scope.clone(),
+            ..Default::default()
         })
         .encryption_shared(encryption)
         .build()

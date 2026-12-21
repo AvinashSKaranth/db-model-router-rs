@@ -97,7 +97,7 @@ fn decrypt_reports_each_envelope_failure() {
     let ring = keyring(sha("k"));
     let msg = |env: &str| decrypt(env, &ring).unwrap_err().message().to_string();
 
-    assert_eq!(msg("plain"), "Invalid envelope format: plain");
+    assert_eq!(msg("plain"), "Invalid envelope format");
     assert_eq!(
         msg("enc:v99999999999:AAAA"),
         "Invalid version tag in envelope"

@@ -116,8 +116,16 @@ fn list_bson(v: &DbValue) -> Vec<Bson> {
 }
 
 fn like_regex(v: &DbValue) -> String {
-    let s = v.as_str().unwrap_or("");
-    let body: Vec<_> = s.trim_matches('%').split('%').map(regex::escape).collect();
+    let owned = match v {
+        DbValue::Text(s) => s.clone(),
+        DbValue::Null => String::new(),
+        other => other.to_string(),
+    };
+    let body: Vec<_> = owned
+        .trim_matches('%')
+        .split('%')
+        .map(regex::escape)
+        .collect();
     body.join(".*")
 }
 
