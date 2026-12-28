@@ -260,6 +260,23 @@ fn closed() -> AppError {
 }
 
 fn pg_query_err(sql: &str, params: &[DbValue], e: &sqlx::Error) -> AppError {
+    if let Some(db_err) = e.as_database_error() {
+        match db_err.code().as_deref() {
+            Some("23503") => {
+                return AppError::Conflict(format!(
+                    "Foreign key constraint violation: {}",
+                    db_err.message()
+                ));
+            }
+            Some("23502") => {
+                return AppError::UnprocessableEntity(format!(
+                    "Not-null constraint violation: {}",
+                    db_err.message()
+                ));
+            }
+            _ => {}
+        }
+    }
     let msg = e.to_string();
     let hint = crate::adapters::compiler::placeholder_hint(D, sql, params, &msg);
     AppError::Database(format!("PostgreSQL query error: {msg}{hint}"))

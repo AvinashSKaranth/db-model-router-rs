@@ -28,7 +28,6 @@ thiserror = "2.0"
 # Async & Runtime
 tokio = { version = "1.43", features = ["full"] }
 async-trait = "0.1"
-arc-swap = "1.7"
 futures = "0.3"
 
 # Observability

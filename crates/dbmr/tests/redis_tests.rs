@@ -236,7 +236,7 @@ async fn test_redis_cov_value_roundtrip_and_generated_ids() {
     // Hash fields are type-tagged: the decimal comes back as a decimal, exactly.
     assert_eq!(r["money"].to_string(), "12.345678901234567890");
     assert!(matches!(r["money"], DbValue::Decimal(_)));
-    assert_eq!(r["blob"], DbValue::Text("hello".into()));
+    assert_eq!(r["blob"], DbValue::Bytes(b"hello".to_vec()));
     assert_eq!(r["doc"], DbValue::Json(serde_json::json!({"a": [1, 2]})));
     assert_eq!(r["name"], DbValue::Text("plain text".into()));
 }

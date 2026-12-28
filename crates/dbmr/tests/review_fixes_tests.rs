@@ -695,3 +695,245 @@ async fn schema_models_keep_the_primary_key_type() {
     let (st, _) = send(&app, "GET", "/abc", &[], Value::Null).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+#[test]
+fn ctx_user_id_handles_number_and_string() {
+    assert_eq!(Context::with_user(json!({"id": 42})).user_id(), Some(42));
+    assert_eq!(Context::with_user(json!({"id": "42"})).user_id(), Some(42));
+    assert_eq!(Context::with_user(json!({"id": "abc"})).user_id(), None);
+    assert_eq!(Context::with_user(json!({})).user_id(), None);
+    assert_eq!(Context::new().user_id(), None);
+}
+
+#[tokio::test]
+async fn before_include_guard_blocks_unauthorized_relation() {
+    let d = db().await;
+    let books = Model::builder(d.clone(), "books")
+        .column("id", "integer")
+        .column("author_id", "required|integer")
+        .column("title", "required|string")
+        .build()
+        .unwrap();
+    let authors = users(d)
+        .hooks(ModelHooks::new().before_include(|rel, ctx| async move {
+            if rel == "books"
+                && ctx.user.get("can_read_books").and_then(Value::as_bool) != Some(true)
+            {
+                return Err(AppError::Unauthorized("Forbidden include".into()));
+            }
+            Ok(())
+        }))
+        .build()
+        .unwrap()
+        .has_many("books", &books, "author_id");
+    seed(&authors).await;
+    books
+        .insert(
+            row([("author_id", 1i64.into()), ("title", "Rust".into())]),
+            &Context::new(),
+        )
+        .await
+        .unwrap();
+
+    let denied = authors
+        .list(Query::new().include(["books"]), &Context::new())
+        .await
+        .unwrap_err();
+    assert_eq!(denied.status_code(), 401);
+
+    let allowed = authors
+        .list(
+            Query::new().include(["books"]),
+            &Context::with_user(json!({"can_read_books": true})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed.data.len(), 2);
+}
+
+#[tokio::test]
+async fn hooks_receive_active_db_handle() {
+    let d = db().await;
+    let seen = Arc::new(tokio::sync::Mutex::new(false));
+    let seen_h = seen.clone();
+    let m = users(d)
+        .hooks(ModelHooks::new().before_create(move |row, ctx| {
+            let seen_h = seen_h.clone();
+            async move {
+                let db = ctx.db.expect("ctx.db must be populated in before_create");
+                let rows = db.query("SELECT COUNT(*) AS c FROM users", &[]).await?;
+                assert_eq!(rows.len(), 1);
+                *seen_h.lock().await = true;
+                Ok(row)
+            }
+        }))
+        .build()
+        .unwrap();
+    seed(&m).await;
+    assert!(*seen.lock().await);
+}
+
+#[tokio::test]
+async fn unique_check_ignores_soft_deleted_rows() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE orgs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE UNIQUE INDEX orgs_name_active ON orgs(name) WHERE is_deleted = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let orgs = Model::builder(Arc::new(SqliteAdapter::new(pool)), "orgs")
+        .column("id", "integer")
+        .column("name", "required|string")
+        .unique(["name"])
+        .safe_delete("is_deleted")
+        .build()
+        .unwrap();
+    let ctx = Context::new();
+    let first = orgs
+        .insert(row([("name", "Acme".into())]), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    // Active row blocks duplicate.
+    let err = orgs
+        .insert(row([("name", "Acme".into())]), &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), 409);
+    // Soft-delete frees the unique name.
+    orgs.remove(first["id"].to_json(), &ctx).await.unwrap();
+    let second = orgs
+        .insert(row([("name", "Acme".into())]), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(second["id"], first["id"]);
+}
+
+#[tokio::test]
+async fn delete_ids_hooks_receive_resolved_pks_and_can_abort() {
+    let d = db().await;
+    let deleted_ids = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let deleted_ids_h = deleted_ids.clone();
+    let m = users(d)
+        .hooks(
+            ModelHooks::new()
+                .before_delete_ids(|ids, _| async move {
+                    if ids
+                        .iter()
+                        .any(|id| *id == dbmr::core::types::DbValue::Int(1))
+                    {
+                        return Err(AppError::Conflict("Cannot delete protected user 1".into()));
+                    }
+                    Ok(ids)
+                })
+                .after_delete_ids(move |ids, _| {
+                    let deleted_ids_h = deleted_ids_h.clone();
+                    async move {
+                        *deleted_ids_h.lock().await = ids;
+                        Ok(Vec::new())
+                    }
+                }),
+        )
+        .build()
+        .unwrap();
+    seed(&m).await;
+
+    // Filter delete matching id=1 is aborted by before_delete_ids.
+    let err = m
+        .remove(json!({"tenant_id": "a"}), &Context::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), 409);
+    assert_eq!(count(&m).await, 2);
+
+    // Filter delete matching id=2 succeeds and passes resolved PK to after_delete_ids.
+    let summary = m
+        .remove(json!({"tenant_id": "b"}), &Context::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.rows, 1);
+    assert_eq!(
+        *deleted_ids.lock().await,
+        vec![dbmr::core::types::DbValue::Int(2)]
+    );
+    assert_eq!(count(&m).await, 1);
+}
+
+#[tokio::test]
+async fn encrypted_column_cannot_be_filtered_sorted_or_deleted_via_http() {
+    let cfg =
+        EncryptionConfig::new("raw:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 1, None).unwrap();
+    let m = users(db().await)
+        .column("secret", "encrypted|string")
+        .encryption(cfg)
+        .build()
+        .unwrap();
+    let app = create_model_router(m);
+    for (method, uri, body) in [
+        ("GET", "/?secret=abc", Value::Null),
+        ("GET", "/?sort=secret", Value::Null),
+        ("DELETE", "/", json!({"secret": "abc"})),
+    ] {
+        let (st, _) = send(&app, method, uri, &[], body).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn patch_out_of_scope_returns_none_before_unique_check() {
+    let m = users(db().await).build().unwrap();
+    seed(&m).await;
+    // Caller scoped to tenant "a" tries to patch tenant "b"'s row (id=2) with Ann's email.
+    let scoped_a = Context::new().with_scope([("tenant_id", json!("a"))]);
+    let res = m
+        .patch(
+            row([("id", 2i64.into()), ("email", "ann@x.io".into())]),
+            &scoped_a,
+        )
+        .await
+        .unwrap();
+    assert!(res.is_none(), "must not leak 409 for out-of-scope row");
+}
+
+#[tokio::test]
+async fn delete_ids_hook_returning_empty_skips_delete() {
+    let m = users(db().await)
+        .hooks(ModelHooks::new().before_delete_ids(|_, _| async move { Ok(Vec::new()) }))
+        .build()
+        .unwrap();
+    seed(&m).await;
+    let s = m
+        .remove(json!({"tenant_id": "a"}), &Context::new())
+        .await
+        .unwrap();
+    assert_eq!(s.rows, 0);
+    assert_eq!(count(&m).await, 2);
+}
+
+#[test]
+fn schema_accepts_nullable_prefix_rule() {
+    let schema = json!({
+        "adapter": "sqlite3",
+        "framework": "axum",
+        "tables": {
+            "t": {
+                "columns": {
+                    "id": "auto_increment",
+                    "note": "nullable|string"
+                }
+            }
+        }
+    })
+    .to_string();
+    assert!(parse_schema(&schema).is_ok());
+}

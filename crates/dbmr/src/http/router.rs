@@ -111,6 +111,7 @@ pub struct ModelRouterState {
     pub options: RouterOptions,
     pub discovery_cache: tokio::sync::RwLock<Option<DiscoveryCache>>,
     warm_lock: tokio::sync::Mutex<()>,
+    dynamic_discover_limit: Arc<tokio::sync::Semaphore>,
     cache_gen: std::sync::atomic::AtomicU64,
 }
 
@@ -201,6 +202,7 @@ impl ModelRouterState {
             options,
             discovery_cache: tokio::sync::RwLock::new(None),
             warm_lock: tokio::sync::Mutex::new(()),
+            dynamic_discover_limit: Arc::new(tokio::sync::Semaphore::new(4)),
             cache_gen: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -651,7 +653,14 @@ async fn read_request(params: HashMap<String, String>, req: Request) -> Result<R
         .filter(|(name, _)| {
             !matches!(
                 name.as_str(),
-                "authorization" | "proxy-authorization" | "cookie" | "x-api-key"
+                "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "x-api-key"
+                    | "x-auth-token"
+                    | "x-session-token"
+                    | "x-csrf-token"
+                    | "x-forwarded-client-cert"
             )
         })
         .filter_map(|(k, v)| {
@@ -710,6 +719,7 @@ async fn read_request(params: HashMap<String, String>, req: Request) -> Result<R
             request: json,
             scope,
             system: false,
+            db: None,
         },
     })
 }
@@ -776,26 +786,15 @@ fn strip_hidden_normalized(v: &mut Value, hidden: &[String]) {
                 let Some((leaf, dirs)) = rest.split_last() else {
                     continue;
                 };
-                let key_of = |m: &serde_json::Map<String, Value>, want: &str| {
-                    m.keys()
-                        .find(|k| k.trim().eq_ignore_ascii_case(want))
-                        .cloned()
-                };
-                let Some(parent_key) = key_of(o, parent) else {
+                let Some(parent_key) = o
+                    .keys()
+                    .find(|k| k.trim().eq_ignore_ascii_case(parent))
+                    .cloned()
+                else {
                     continue;
                 };
-                let mut cur = o.get_mut(&parent_key);
-                for dir in dirs {
-                    cur = cur.and_then(|val| {
-                        let m = val.as_object_mut()?;
-                        let k = key_of(m, dir)?;
-                        m.get_mut(&k)
-                    });
-                }
-                if let Some(m) = cur.and_then(Value::as_object_mut) {
-                    if let Some(k) = key_of(m, leaf) {
-                        m.shift_remove(&k);
-                    }
+                if let Some(val) = o.get_mut(&parent_key) {
+                    crate::core::json::remove_json_path_ci(val, dirs, leaf);
                 }
             }
             if let Some(d) = o.get_mut("data").filter(|d| d.is_array()) {
@@ -840,11 +839,13 @@ fn read_query(st: &ModelRouterState, payload: &Value) -> Result<(Query, Option<S
         .chain(q.sort.iter().map(|s| s.column.as_str()))
         .chain(q.select_columns.iter().flatten().map(String::as_str));
     check_client_columns(st, cols)?;
-    if q.filter
-        .groups
+    if q.filter.groups.iter().flatten().any(|c| {
+        !st.model.is_filterable_column(c.column.as_str())
+            || st.model.is_encrypted_column(c.column.as_str())
+    }) || q
+        .sort
         .iter()
-        .flatten()
-        .any(|c| !st.model.is_filterable_column(c.column.as_str()))
+        .any(|s| st.model.is_encrypted_column(s.column.as_str()))
     {
         return Err(invalid_filter());
     }
@@ -864,11 +865,10 @@ fn read_query(st: &ModelRouterState, payload: &Value) -> Result<(Query, Option<S
 fn check_delete_criteria(st: &ModelRouterState, criteria: &Value) -> Result<(), Response> {
     let f = data_to_filter(criteria, st.model.pk()).map_err(|e| error_response(&e))?;
     check_client_columns(st, f.groups.iter().flatten().map(|c| c.column.as_str()))?;
-    if f.groups
-        .iter()
-        .flatten()
-        .any(|c| !st.model.is_filterable_column(c.column.as_str()))
-    {
+    if f.groups.iter().flatten().any(|c| {
+        !st.model.is_filterable_column(c.column.as_str())
+            || st.model.is_encrypted_column(c.column.as_str())
+    }) {
         return Err(invalid_filter());
     }
     Ok(())
@@ -1154,6 +1154,11 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
         return Ok(ok_json(meta));
     }
 
+    let _permit = st
+        .dynamic_discover_limit
+        .acquire()
+        .await
+        .map_err(|_| error_response(&AppError::Internal("Discovery limiter closed".into())))?;
     let visible_cols = discoverable_columns(model, &hidden_lower);
     let mut col_metas = Vec::with_capacity(model.structure().len() + 1);
     for (col, col_type) in visible_cols {

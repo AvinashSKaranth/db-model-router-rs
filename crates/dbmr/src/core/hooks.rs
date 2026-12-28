@@ -23,9 +23,10 @@
 //! transaction, so it may use the database), and its error reaches the caller without
 //! undoing the write.
 
+use crate::core::adapter::DatabaseAdapter;
 use crate::core::error::Result;
 use crate::core::filter::FilterExpr;
-use crate::core::types::{RowMap, WriteSummary};
+use crate::core::types::{DbValue, RowMap, WriteSummary};
 use serde_json::{Map, Value};
 use std::future::Future;
 use std::pin::Pin;
@@ -36,7 +37,7 @@ use std::sync::Arc;
 /// The HTTP router builds it from the request: `user` from a [`CurrentUser`] extension,
 /// `scope` from a [`Scope`] extension, `request` from the method, path, params, query,
 /// headers and body. Code outside HTTP (jobs, workers) builds it directly.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Context {
     pub user: Value,
     pub request: Value,
@@ -48,6 +49,21 @@ pub struct Context {
     /// Trusted call that may run without the columns a model requires with
     /// `require_scope` (cross-scope jobs). Set by [`Context::system`].
     pub system: bool,
+    /// Active database adapter (or transaction adapter when running via `Model::with_tx`).
+    /// Populated automatically by `Model` before invoking lifecycle hooks.
+    pub db: Option<Arc<dyn DatabaseAdapter>>,
+}
+
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("user", &self.user)
+            .field("request", &self.request)
+            .field("scope", &self.scope)
+            .field("system", &self.system)
+            .field("db", &self.db.as_ref().map(|_| "<adapter>"))
+            .finish()
+    }
 }
 
 impl Context {
@@ -73,6 +89,16 @@ impl Context {
             user,
             ..Self::default()
         }
+    }
+
+    /// Convenience accessor for `ctx.user["id"]` as an `i64`.
+    /// Handles JSON numbers and numeric strings; returns `None` when missing, null, or non-numeric.
+    #[must_use]
+    pub fn user_id(&self) -> Option<i64> {
+        self.user.get("id").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
     }
 
     /// Confine the call to these column values (see [`Context::scope`]):
@@ -115,6 +141,7 @@ impl Scope {
 pub type BoxFut<R> = Pin<Box<dyn Future<Output = Result<R>> + Send>>;
 pub type HookFn<T> = Arc<dyn Fn(T, Context) -> BoxFut<T> + Send + Sync>;
 pub type BulkHookFn = Arc<dyn Fn(BulkOp, WriteSummary, Context) -> BoxFut<()> + Send + Sync>;
+pub type IncludeGuardFn = Arc<dyn Fn(String, Context) -> BoxFut<()> + Send + Sync>;
 
 /// Which bulk operation finished (argument of `after_bulk`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +159,12 @@ pub struct ModelHooks {
     pub before_upsert: Option<HookFn<RowMap>>,
     /// Receives the raw delete criteria (JSON) and may replace it.
     pub before_delete: Option<HookFn<Value>>,
+    /// Receives the resolved primary keys about to be deleted (after `before_delete`,
+    /// the mass-delete guard, and scope filtering). Return `Err` to abort the delete.
+    pub before_delete_ids: Option<HookFn<Vec<DbValue>>>,
     pub before_find: Option<HookFn<FilterExpr>>,
+    /// Runs before expanding each `?include=<relation>` name. Return `Err` to deny access.
+    pub before_include: Option<IncludeGuardFn>,
 
     pub after_save: Option<HookFn<RowMap>>,
     pub after_create: Option<HookFn<RowMap>>,
@@ -141,6 +173,8 @@ pub struct ModelHooks {
     pub after_find: Option<HookFn<Vec<RowMap>>>,
     /// Receives the adapter remove summary; its return value is ignored by the caller.
     pub after_delete: Option<HookFn<WriteSummary>>,
+    /// Receives the primary keys matched and deleted by the remove operation.
+    pub after_delete_ids: Option<HookFn<Vec<DbValue>>>,
     pub after_bulk: Option<BulkHookFn>,
 }
 
@@ -178,6 +212,7 @@ impl ModelHooks {
     setter!(before_update, RowMap);
     setter!(before_upsert, RowMap);
     setter!(before_delete, Value);
+    setter!(before_delete_ids, Vec<DbValue>);
     setter!(before_find, FilterExpr);
     setter!(after_save, RowMap);
     setter!(after_create, RowMap);
@@ -185,6 +220,17 @@ impl ModelHooks {
     setter!(after_upsert, RowMap);
     setter!(after_find, Vec<RowMap>);
     setter!(after_delete, WriteSummary);
+    setter!(after_delete_ids, Vec<DbValue>);
+
+    #[must_use]
+    pub fn before_include<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(String, Context) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.before_include = Some(Arc::new(move |rel, c| Box::pin(f(rel, c))));
+        self
+    }
 
     #[must_use]
     pub fn after_bulk<F, Fut>(mut self, f: F) -> Self

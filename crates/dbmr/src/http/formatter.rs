@@ -67,13 +67,25 @@ fn xml_tag(key: &str) -> String {
     out
 }
 
-/// Header = keys of the first row; lines joined by `\n`, no trailing newline.
+/// Header = union of keys across all rows (first-seen order); lines joined by `\n`, no trailing newline.
 #[must_use]
 pub fn format_csv(rows: &[Value]) -> String {
-    let Some(Value::Object(first)) = rows.first() else {
+    if rows.is_empty() {
         return String::new();
-    };
-    let headers: Vec<&String> = first.keys().collect();
+    }
+    let mut headers: Vec<&String> = Vec::new();
+    for row in rows {
+        if let Value::Object(map) = row {
+            for k in map.keys() {
+                if !headers.contains(&k) {
+                    headers.push(k);
+                }
+            }
+        }
+    }
+    if headers.is_empty() {
+        return String::new();
+    }
     let mut lines = vec![headers
         .iter()
         .map(|h| csv_quote(h.as_str()))
@@ -132,5 +144,7 @@ mod tests {
             "a,b,c,d\n1,\"x,y\",,\"{\"\"k\"\":1}\"\n2,,,"
         );
         assert!(format_xml(&rows).contains("<d>{&quot;k&quot;:1}</d>"));
+        let mixed = [json!({"a": 1}), json!({"a": 2, "b": "hi"})];
+        assert_eq!(format_csv(&mixed), "a,b\n1,\n2,hi");
     }
 }

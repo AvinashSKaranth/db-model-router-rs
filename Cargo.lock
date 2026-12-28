@@ -882,7 +882,6 @@ name = "dbmr"
 version = "0.0.7"
 dependencies = [
  "aes-gcm",
- "arc-swap",
  "async-trait",
  "axum",
  "base64 0.22.1",

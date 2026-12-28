@@ -43,6 +43,44 @@ fn json_safe_parse_depth(val: &Value, depth: usize) -> Value {
     }
 }
 
+/// Walk `path` inside a JSON object matching keys in a trimmed, ASCII-case-insensitive way.
+pub(crate) fn json_path_mut_ci<'a>(v: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    let mut cur = v;
+    for seg in path {
+        let want = seg.trim();
+        let obj = cur.as_object_mut()?;
+        let key = obj
+            .keys()
+            .find(|k| k.trim().eq_ignore_ascii_case(want))
+            .cloned()?;
+        cur = obj.get_mut(&key)?;
+    }
+    Some(cur)
+}
+
+/// Remove a dotted path (trimmed, ASCII-case-insensitive) from inside a JSON object.
+pub(crate) fn remove_json_path_ci(json: &mut Value, dirs: &[&str], leaf: &str) {
+    let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
+        let want = want.trim();
+        o.keys()
+            .find(|k| k.trim().eq_ignore_ascii_case(want))
+            .cloned()
+    };
+    let mut cur = Some(json);
+    for dir in dirs {
+        cur = cur.and_then(|v| {
+            let o = v.as_object_mut()?;
+            let k = key_of(o, dir)?;
+            o.get_mut(&k)
+        });
+    }
+    if let Some(o) = cur.and_then(Value::as_object_mut) {
+        if let Some(k) = key_of(o, leaf) {
+            o.shift_remove(&k);
+        }
+    }
+}
+
 /// Recursively stringifies object/array values inside maps.
 #[must_use]
 pub fn json_stringify(val: &Value) -> Value {

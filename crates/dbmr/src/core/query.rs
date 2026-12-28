@@ -26,7 +26,7 @@ pub const MAX_INCLUDES: usize = 16;
 pub struct Query {
     pub filter: FilterExpr,
     pub sort: Vec<SortKey>,
-    /// Column projection applied after decryption, before `after_find`.
+    /// Column projection applied after `after_find` and includes, before concealing hidden columns.
     pub select_columns: Option<Vec<String>>,
     /// Free-text term fanned out over the model's `search_columns` (LIKE).
     pub search: Option<String>,
