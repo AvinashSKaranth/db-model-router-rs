@@ -298,7 +298,7 @@ fn json_object(v: &DbValue) -> Option<Value> {
 }
 
 fn json_path_mut<'a>(v: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
-    path.iter().try_fold(v, |cur, k| cur.get_mut(k.as_str()))
+    crate::core::json::json_path_mut_ci(v, path)
 }
 
 /// Node `serializeValue`: typed value to the plaintext that gets encrypted.
@@ -403,6 +403,23 @@ mod tests {
         assert_eq!(back["age"], 42);
         assert_eq!(back["ok"], true);
         assert_eq!(back["profile"]["dob"], "2000-01-01 00:00:00");
+    }
+
+    #[test]
+    fn nested_json_encryption_is_case_insensitive() {
+        use crate::core::types::{json_to_row, row_to_json};
+        let rules = [crate::core::rules::compile("profile.dob", "encrypted|datetime").unwrap()];
+        let meta = EncryptionMeta::from_rules(&rules);
+        let cfg =
+            EncryptionConfig::new("raw:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 1, None)
+                .unwrap();
+        let mut row = json_to_row(&serde_json::json!({"profile": {"DOB": "2000-01-01"}}));
+        meta.encrypt_row(&cfg, &mut row).unwrap();
+        let stored = row_to_json(&row);
+        assert!(is_encrypted(stored["profile"]["DOB"].as_str().unwrap()));
+        meta.decrypt_row(&cfg, &mut row).unwrap();
+        let back = row_to_json(&row);
+        assert_eq!(back["profile"]["DOB"], "2000-01-01");
     }
 
     #[test]

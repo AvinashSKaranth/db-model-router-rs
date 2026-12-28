@@ -39,6 +39,7 @@ impl RedisAdapter {
 /// `""` is NULL) so values read back with the type they were written with: text that
 /// looks like a number stays text.
 fn to_hash_value(v: &DbValue) -> String {
+    use base64::Engine;
     match v {
         DbValue::Null => String::new(),
         DbValue::Bool(b) => format!("b:{b}"),
@@ -46,12 +47,13 @@ fn to_hash_value(v: &DbValue) -> String {
         DbValue::Float(f) => format!("f:{f}"),
         DbValue::Decimal(d) => format!("d:{d}"),
         DbValue::Text(t) => format!("s:{t}"),
-        DbValue::Bytes(b) => format!("s:{}", String::from_utf8_lossy(b)),
+        DbValue::Bytes(b) => format!("y:{}", base64::engine::general_purpose::STANDARD.encode(b)),
         DbValue::Json(j) => format!("j:{j}"),
     }
 }
 
 fn from_hash_value(v: &str) -> DbValue {
+    use base64::Engine;
     let Some((tag, body)) = v.split_once(':') else {
         return if v.is_empty() {
             DbValue::Null
@@ -62,6 +64,9 @@ fn from_hash_value(v: &str) -> DbValue {
     let text = || DbValue::Text(body.to_string());
     match tag {
         "s" => text(),
+        "y" => base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .map_or_else(|_| text(), DbValue::Bytes),
         "b" => DbValue::Bool(body == "true"),
         "i" => body.parse().map_or_else(|_| text(), DbValue::Int),
         "f" => body.parse().map_or_else(|_| text(), DbValue::Float),
@@ -87,13 +92,17 @@ for i = 0, n - 1 do
   if v ~= ARGV[3 + 2 * i] then return 0 end
 end
 if ARGV[2 + 2 * n] == '1' then return redis.call('DEL', KEYS[1]) end
-redis.call('HSET', KEYS[1], unpack(ARGV, 3 + 2 * n))
+for i = 3 + 2 * n, #ARGV, 2 do
+  redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+end
 return 1
 ";
 
 const INSERT_SCRIPT: &str = r"
 if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
-redis.call('HSET', KEYS[1], unpack(ARGV))
+for i = 1, #ARGV, 2 do
+  redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+end
 return 1
 ";
 
@@ -176,16 +185,30 @@ fn matches_condition(row: &RowMap, cond: &Condition) -> bool {
         Operator::Lte => compare(val, &cond.value).is_some_and(Ordering::is_le),
         Operator::Like => {
             if let (Some(s), Some(pat)) = (val.as_str(), cond.value.as_str()) {
-                let clean_pat = pat.trim_matches('%').to_lowercase();
-                s.to_lowercase().contains(&clean_pat)
+                let hay = s.to_lowercase();
+                let mut rest = hay.as_str();
+                pat.split('%').filter(|seg| !seg.is_empty()).all(|seg| {
+                    let seg = seg.to_lowercase();
+                    rest.find(&seg).is_some_and(|pos| {
+                        rest = &rest[pos + seg.len()..];
+                        true
+                    })
+                })
             } else {
                 false
             }
         }
         Operator::NotLike => {
             if let (Some(s), Some(pat)) = (val.as_str(), cond.value.as_str()) {
-                let clean_pat = pat.trim_matches('%').to_lowercase();
-                !s.to_lowercase().contains(&clean_pat)
+                let hay = s.to_lowercase();
+                let mut rest = hay.as_str();
+                !pat.split('%').filter(|seg| !seg.is_empty()).all(|seg| {
+                    let seg = seg.to_lowercase();
+                    rest.find(&seg).is_some_and(|pos| {
+                        rest = &rest[pos + seg.len()..];
+                        true
+                    })
+                })
             } else {
                 true
             }

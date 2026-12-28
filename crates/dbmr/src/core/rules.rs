@@ -251,7 +251,9 @@ fn check(rule: &Rule, v: &DbValue) -> bool {
         Rule::Array => matches!(v, DbValue::Json(Value::Array(_))),
         Rule::Datetime => {
             let s = js_string(v);
-            s.len() == 19 && chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S").is_ok()
+            (s.len() == 19
+                && chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S").is_ok())
+                || (s.len() == 10 && chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok())
         }
         Rule::Email => EMAIL_RE.is_match(&js_string(v)),
         Rule::MaxLength(n) => js_string(v).encode_utf16().count() <= *n,
@@ -468,6 +470,7 @@ mod tests {
         assert!(err("boolean", Some("1".into())).is_none());
         assert!(err("boolean", Some("yes".into())).is_some());
         assert!(err("datetime", Some("2024-01-02 03:04:05".into())).is_none());
+        assert!(err("datetime", Some("2024-01-02".into())).is_none());
         assert!(err("datetime", Some("2024-01-02T03:04:05".into())).is_some());
         assert!(err("regex:^a:b$", Some("a:b".into())).is_none());
         assert_eq!(

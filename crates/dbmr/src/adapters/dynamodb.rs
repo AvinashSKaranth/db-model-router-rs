@@ -117,9 +117,14 @@ impl DynamoDbAdapter {
         secret_key: &str,
         session_token: Option<&str>,
     ) -> Arc<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Arc::new(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
-            client: reqwest::Client::new(),
+            client,
             creds: SigV4 {
                 access_key: access_key.to_string(),
                 secret_key: secret_key.to_string(),
@@ -320,6 +325,19 @@ fn is_ordering(op: &Operator) -> bool {
     )
 }
 
+fn like_match_ci(haystack: &str, pattern: &str) -> bool {
+    let hay = haystack.to_lowercase();
+    let mut rest = hay.as_str();
+    for seg in pattern.split('%').filter(|s| !s.is_empty()) {
+        let seg = seg.to_lowercase();
+        let Some(pos) = rest.find(&seg) else {
+            return false;
+        };
+        rest = &rest[pos + seg.len()..];
+    }
+    true
+}
+
 fn matches_filter(row: &RowMap, filter: &FilterExpr, safe_delete: Option<&str>) -> bool {
     if let Some(sd) = safe_delete {
         if let Some(val) = row.get(sd) {
@@ -350,16 +368,8 @@ fn matches_filter(row: &RowMap, filter: &FilterExpr, safe_delete: Option<&str>) 
                 Operator::Lte => cmp_dbvalue(row_val, &cond.value).is_le(),
                 Operator::IsNull => matches!(row_val, DbValue::Null),
                 Operator::IsNotNull => !matches!(row_val, DbValue::Null),
-                Operator::Like => {
-                    let s_row = row_val.to_string().to_lowercase();
-                    let s_val = cond.value.to_string().trim_matches('%').to_lowercase();
-                    s_row.contains(&s_val)
-                }
-                Operator::NotLike => {
-                    let s_row = row_val.to_string().to_lowercase();
-                    let s_val = cond.value.to_string().trim_matches('%').to_lowercase();
-                    !s_row.contains(&s_val)
-                }
+                Operator::Like => like_match_ci(&row_val.to_string(), &cond.value.to_string()),
+                Operator::NotLike => !like_match_ci(&row_val.to_string(), &cond.value.to_string()),
                 Operator::In => {
                     if let DbValue::Json(Value::Array(arr)) = &cond.value {
                         arr.iter().any(|item| {

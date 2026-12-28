@@ -5,7 +5,7 @@ use thiserror::Error;
 
 static COLUMN_RULE_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[allow(clippy::unwrap_used)]
-    Regex::new(r"^(encrypted\|)?(required\|)?(string|integer|numeric|boolean|object|datetime|auto_increment)(:[^|]+)?(\|[^|]+)*$").unwrap()
+    Regex::new(r"^((encrypted|required|nullable)\|)*(string|integer|numeric|boolean|object|datetime|auto_increment)(:[^|]+)?(\|[^|]+)*$").unwrap()
 });
 
 pub static VALID_ADAPTERS: &[&str] = &[

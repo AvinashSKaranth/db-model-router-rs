@@ -672,32 +672,14 @@ impl Model {
                     .find(|(k, _)| k.trim().eq_ignore_ascii_case(parent))
                     .map(|(_, v)| v);
                 if let Some(slot) = slot {
-                    let remove_nested = |json: &mut Value| {
-                        let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
-                            o.keys()
-                                .find(|k| k.trim().eq_ignore_ascii_case(want))
-                                .cloned()
-                        };
-                        let mut cur = Some(json);
-                        for dir in dirs {
-                            cur = cur.and_then(|v| {
-                                let o = v.as_object_mut()?;
-                                let k = key_of(o, dir)?;
-                                o.get_mut(&k)
-                            });
-                        }
-                        if let Some(o) = cur.and_then(Value::as_object_mut) {
-                            if let Some(k) = key_of(o, leaf) {
-                                o.shift_remove(&k);
-                            }
-                        }
-                    };
                     match slot {
-                        DbValue::Json(json) => remove_nested(json),
+                        DbValue::Json(json) => {
+                            crate::core::json::remove_json_path_ci(json, dirs, leaf);
+                        }
                         DbValue::Text(s) => {
                             if let Ok(mut json) = serde_json::from_str::<Value>(s) {
                                 if json.is_object() {
-                                    remove_nested(&mut json);
+                                    crate::core::json::remove_json_path_ci(&mut json, dirs, leaf);
                                     if let Ok(serialized) = serde_json::to_string(&json) {
                                         *s = serialized;
                                     }
@@ -734,32 +716,15 @@ impl Model {
             let Some((leaf, dirs)) = key.split_last() else {
                 continue;
             };
-            let remove_nested = |json: &mut Value| {
-                let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
-                    o.keys()
-                        .find(|k| k.trim().eq_ignore_ascii_case(want))
-                        .cloned()
-                };
-                let mut cur = Some(json);
-                for dir in dirs {
-                    cur = cur.and_then(|v| {
-                        let o = v.as_object_mut()?;
-                        let k = key_of(o, dir)?;
-                        o.get_mut(&k)
-                    });
-                }
-                if let Some(o) = cur.and_then(Value::as_object_mut) {
-                    if let Some(k) = key_of(o, leaf) {
-                        o.shift_remove(&k);
-                    }
-                }
-            };
+            let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
             match slot {
-                DbValue::Json(json) => remove_nested(json),
+                DbValue::Json(json) => {
+                    crate::core::json::remove_json_path_ci(json, &dir_refs, leaf);
+                }
                 DbValue::Text(s) => {
                     if let Ok(mut json) = serde_json::from_str::<Value>(s) {
                         if json.is_object() {
-                            remove_nested(&mut json);
+                            crate::core::json::remove_json_path_ci(&mut json, &dir_refs, leaf);
                             if let Ok(serialized) = serde_json::to_string(&json) {
                                 *s = serialized;
                             }
@@ -932,16 +897,25 @@ impl Model {
         FilterExpr::eq(self.pk(), id)
     }
 
+    /// Clone `ctx` with this model's active adapter (or transaction adapter under `with_tx`)
+    /// so hooks can query the database directly inside the same transaction.
+    fn hook_ctx(&self, ctx: &Context) -> Context {
+        let mut c = ctx.clone();
+        c.db = Some(self.db.clone());
+        c
+    }
+
     /// `before_save` + `before_<op>` hooks for one row.
     async fn before(&self, mut row: RowMap, op: BulkOp, ctx: &Context) -> Result<RowMap> {
         let h = &self.inner.hooks;
-        row = hooks::run(h.before_save.as_ref(), row, ctx).await?;
+        let hctx = self.hook_ctx(ctx);
+        row = hooks::run(h.before_save.as_ref(), row, &hctx).await?;
         match op {
-            BulkOp::Insert => hooks::run(h.before_create.as_ref(), row, ctx).await,
-            BulkOp::Update => hooks::run(h.before_update.as_ref(), row, ctx).await,
+            BulkOp::Insert => hooks::run(h.before_create.as_ref(), row, &hctx).await,
+            BulkOp::Update => hooks::run(h.before_update.as_ref(), row, &hctx).await,
             BulkOp::Upsert => {
-                row = hooks::run(h.before_update.as_ref(), row, ctx).await?;
-                hooks::run(h.before_upsert.as_ref(), row, ctx).await
+                row = hooks::run(h.before_update.as_ref(), row, &hctx).await?;
+                hooks::run(h.before_upsert.as_ref(), row, &hctx).await
             }
         }
     }
@@ -949,13 +923,14 @@ impl Model {
     /// `after_save` + `after_<op>` hooks for one record.
     async fn after(&self, mut rec: RowMap, op: BulkOp, ctx: &Context) -> Result<RowMap> {
         let h = &self.inner.hooks;
-        rec = hooks::run(h.after_save.as_ref(), rec, ctx).await?;
+        let hctx = self.hook_ctx(ctx);
+        rec = hooks::run(h.after_save.as_ref(), rec, &hctx).await?;
         match op {
-            BulkOp::Insert => hooks::run(h.after_create.as_ref(), rec, ctx).await,
-            BulkOp::Update => hooks::run(h.after_update.as_ref(), rec, ctx).await,
+            BulkOp::Insert => hooks::run(h.after_create.as_ref(), rec, &hctx).await,
+            BulkOp::Update => hooks::run(h.after_update.as_ref(), rec, &hctx).await,
             BulkOp::Upsert => {
-                rec = hooks::run(h.after_update.as_ref(), rec, ctx).await?;
-                hooks::run(h.after_upsert.as_ref(), rec, ctx).await
+                rec = hooks::run(h.after_update.as_ref(), rec, &hctx).await?;
+                hooks::run(h.after_upsert.as_ref(), rec, &hctx).await
             }
         }
     }
@@ -1382,7 +1357,7 @@ impl Model {
             );
         }
         if let Some(h) = &self.inner.hooks.after_bulk {
-            h(op, summary.clone(), ctx.clone()).await?;
+            h(op, summary.clone(), self.hook_ctx(ctx)).await?;
         }
         Ok(summary)
     }
@@ -1453,8 +1428,9 @@ impl Model {
     pub async fn patch(&self, row: RowMap, ctx: &Context) -> Result<Option<RowMap>> {
         let scope = self.scope(ctx)?;
         let h = &self.inner.hooks;
-        let mut data = hooks::run(h.before_save.as_ref(), row, ctx).await?;
-        data = hooks::run(h.before_update.as_ref(), data, ctx).await?;
+        let hctx = self.hook_ctx(ctx);
+        let mut data = hooks::run(h.before_save.as_ref(), row, &hctx).await?;
+        data = hooks::run(h.before_update.as_ref(), data, &hctx).await?;
         self.apply_scope(&mut data, "", true, ctx)?;
         self.strip_timestamps(&mut data);
         if !data.contains_key(self.pk()) {
@@ -1479,6 +1455,13 @@ impl Model {
                 "Primary key is required for patch".to_string(),
             ));
         }
+        let sd = self.safe_delete();
+        let key = self.pk_filter(pk_val.clone()).and_expr(&scope);
+        // Verify the target row is visible in scope before running unique checks so a
+        // cross-tenant caller cannot probe global unique values via 409 vs 404.
+        if !scope.is_empty() && self.get_one(&key, sd).await?.is_none() {
+            return Ok(None);
+        }
         self.check_unique(std::slice::from_ref(&data), false, true)
             .await?;
         self.check_refs(std::slice::from_ref(&data), false, ctx)
@@ -1489,8 +1472,6 @@ impl Model {
 
         // Only the supplied columns, in one statement on the primary key: no snapshot to
         // overwrite a concurrent change with, and a deleted row stays deleted.
-        let sd = self.safe_delete();
-        let key = self.pk_filter(pk_val).and_expr(&scope);
         data.shift_remove(self.pk());
         self.strip_unknown(&mut data);
         self.stamp(&mut data, false);
@@ -1583,8 +1564,9 @@ impl Model {
         ctx: &Context,
     ) -> Result<WriteSummary> {
         let scope = self.scope(ctx)?;
+        let hctx = self.hook_ctx(ctx);
         let original = guard.map(|_| criteria.clone());
-        let criteria = hooks::run(self.inner.hooks.before_delete.as_ref(), criteria, ctx).await?;
+        let criteria = hooks::run(self.inner.hooks.before_delete.as_ref(), criteria, &hctx).await?;
         let (parsed, filter) = match (guard, original) {
             (Some(guard), Some(original)) if criteria == original => (criteria, guard.clone()),
             _ => {
@@ -1604,12 +1586,73 @@ impl Model {
         if let Some(guard) = guard {
             filter = filter.and_expr(guard);
         }
+        let resolved_ids = if self.inner.hooks.before_delete_ids.is_some()
+            || self.inner.hooks.after_delete_ids.is_some()
+        {
+            let pk = self.pk();
+            let res = self
+                .db
+                .get(
+                    self.table_name(),
+                    &filter,
+                    &[],
+                    self.safe_delete(),
+                    GetOptions {
+                        count: false,
+                        limit: None,
+                        offset: None,
+                    },
+                )
+                .await?;
+            Some(
+                res.data
+                    .into_iter()
+                    .filter_map(|mut r| r.shift_remove(pk).filter(|v| !v.is_null()))
+                    .collect::<Vec<DbValue>>(),
+            )
+        } else {
+            None
+        };
+        let resolved_ids = match resolved_ids {
+            Some(ids) => {
+                Some(hooks::run(self.inner.hooks.before_delete_ids.as_ref(), ids, &hctx).await?)
+            }
+            None => None,
+        };
+        if let Some(ids) = &resolved_ids {
+            if ids.is_empty() {
+                let summary = WriteSummary {
+                    rows: 0,
+                    message: format!("0 {} removed", self.table_name()),
+                    id: None,
+                    record: None,
+                };
+                if let Some(h) = &self.inner.hooks.after_delete {
+                    h(summary.clone(), hctx.clone()).await?;
+                }
+                let _ = hooks::run(
+                    self.inner.hooks.after_delete_ids.as_ref(),
+                    Vec::new(),
+                    &hctx,
+                )
+                .await?;
+                self.emit("delete", parsed);
+                return Ok(summary);
+            }
+            // Narrow the delete to the exact IDs approved by `before_delete_ids` so
+            // concurrently inserted/changed rows cannot slip through unchecked.
+            let id_json = Value::Array(ids.iter().map(DbValue::to_json).collect());
+            filter = filter.and(self.pk(), Operator::In, DbValue::Json(id_json));
+        }
         let summary = self
             .db
             .remove_rows(self.table_name(), &filter, self.safe_delete())
             .await?;
         if let Some(h) = &self.inner.hooks.after_delete {
-            h(summary.clone(), ctx.clone()).await?;
+            h(summary.clone(), hctx.clone()).await?;
+        }
+        if let Some(ids) = resolved_ids {
+            let _ = hooks::run(self.inner.hooks.after_delete_ids.as_ref(), ids, &hctx).await?;
         }
         self.emit("delete", parsed);
         Ok(summary)
@@ -1648,7 +1691,7 @@ impl Model {
         let filter = hooks::run(
             self.inner.hooks.before_find.as_ref(),
             self.pk_filter(id),
-            ctx,
+            &self.hook_ctx(ctx),
         )
         .await?
         .normalized()
@@ -1673,7 +1716,7 @@ impl Model {
         let rec = match &self.inner.hooks.after_find {
             None => rec,
             Some(h) => {
-                let mut out = h(vec![rec.clone()], ctx.clone()).await?;
+                let mut out = h(vec![rec.clone()], self.hook_ctx(ctx)).await?;
                 // Node: take h[0] when non-empty, else keep the record.
                 if out.is_empty() {
                     rec
@@ -1699,7 +1742,7 @@ impl Model {
         let mut rec = match &self.inner.hooks.after_find {
             None => rec,
             Some(h) => {
-                let mut out = h(vec![rec.clone()], ctx.clone()).await?;
+                let mut out = h(vec![rec.clone()], self.hook_ctx(ctx)).await?;
                 if out.is_empty() {
                     rec
                 } else {
@@ -1725,8 +1768,9 @@ impl Model {
 
     /// Attach `include`d relations to `rows` (one query per relation).
     /// Declared unique keys behave the same on every adapter: an insert repeating the key
-    /// of a stored row (soft-deleted ones included) or of an earlier row in the batch is
-    /// 409 `Duplicate value for unique key (a, b).` Keys with a NULL part never conflict.
+    /// of an active row (soft-deleted rows are ignored when `safe_delete` is configured) or
+    /// of an earlier row in the batch is 409 `Duplicate value for unique key (a, b).`
+    /// Keys with a NULL part never conflict.
     // ponytail: check-then-insert is not atomic; SQL unique constraints still back it up
     // under concurrent inserts, MongoDB/Redis/DynamoDB need their own unique index for that.
     ///
@@ -1778,7 +1822,14 @@ impl Model {
             }
             let found = self
                 .db
-                .list(self.table_name(), &filter, &[], None, 0, keys.len() as u64)
+                .list(
+                    self.table_name(),
+                    &filter,
+                    &[],
+                    self.safe_delete(),
+                    0,
+                    keys.len() as u64,
+                )
                 .await?;
             for hit in &found.data {
                 let hit_key = key_of(hit);
@@ -2008,12 +2059,16 @@ impl Model {
     }
 
     async fn attach(&self, rows: &mut [RowMap], include: &[String], ctx: &Context) -> Result<()> {
+        let hctx = self.hook_ctx(ctx);
         for name in include {
             let Some(rel) = self.inner.relations.iter().find(|r| &r.name == name) else {
                 return Err(AppError::UnprocessableEntity(format!(
                     "Unknown include \"{name}\""
                 )));
             };
+            if let Some(guard) = &self.inner.hooks.before_include {
+                guard(name.clone(), hctx.clone()).await?;
+            }
             let (local, remote) = match rel.kind {
                 RelationKind::HasMany => (self.pk(), rel.foreign_key.as_str()),
                 RelationKind::BelongsTo => (rel.foreign_key.as_str(), rel.model.pk()),
@@ -2080,7 +2135,12 @@ impl Model {
         // Run `after_find` before `select_columns` projection so masking/gating hooks
         // always see full rows even when the client omits gating columns via `select_columns`.
         // Attach includes before projection so FK/PK columns remain available to `attach`.
-        let mut rows = hooks::run(self.inner.hooks.after_find.as_ref(), rows, ctx).await?;
+        let mut rows = hooks::run(
+            self.inner.hooks.after_find.as_ref(),
+            rows,
+            &self.hook_ctx(ctx),
+        )
+        .await?;
         self.attach(&mut rows, &q.include, ctx).await?;
         if let Some(cols) = q.select_columns.as_deref().filter(|c| !c.is_empty()) {
             let mut keep = cols.to_vec();
@@ -2102,10 +2162,14 @@ impl Model {
     async fn find_filter(&self, q: &Query, ctx: &Context) -> Result<FilterExpr> {
         let scope = self.scope(ctx)?;
         let f = self.coerce_filter(q.effective_filter(&self.inner.options.search_columns));
-        Ok(hooks::run(self.inner.hooks.before_find.as_ref(), f, ctx)
-            .await?
-            .normalized()
-            .and_expr(&scope))
+        Ok(hooks::run(
+            self.inner.hooks.before_find.as_ref(),
+            f,
+            &self.hook_ctx(ctx),
+        )
+        .await?
+        .normalized()
+        .and_expr(&scope))
     }
 
     /// Query-string values are text. Convert them to the declared column type (the same
@@ -2340,10 +2404,14 @@ impl Model {
         }
         let scope = self.scope(ctx)?;
         let initial_filter = FilterExpr::empty();
-        let mut filter = hooks::run(self.inner.hooks.before_find.as_ref(), initial_filter, ctx)
-            .await?
-            .normalized()
-            .and_expr(&scope);
+        let mut filter = hooks::run(
+            self.inner.hooks.before_find.as_ref(),
+            initial_filter,
+            &self.hook_ctx(ctx),
+        )
+        .await?
+        .normalized()
+        .and_expr(&scope);
         if let Some(extra) = extra_filter {
             filter = filter.and_expr(extra);
         }
