@@ -142,7 +142,7 @@ async fn main() -> dbmr::Result<()> {
         ))
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.status(), StatusCode::CREATED);
     for (i, expected) in [1, 0].into_iter().enumerate() {
         let res = app
             .clone()
