@@ -168,12 +168,15 @@ impl OracleAdapter {
         }
     }
 
-    /// Outside a transaction every write commits immediately.
-    async fn autocommit(&self, conn: &Connection) -> Result<()> {
+    /// Outside a transaction every write commits immediately. On commit failure the
+    /// connection is marked failed and dropped from the pool so a stale transaction
+    /// can never be reused by another request.
+    async fn autocommit(&self, conn: &mut Pooled) -> Result<()> {
         if self.tx.is_none() {
-            conn.commit()
-                .await
-                .map_err(|e| AppError::Database(format!("Oracle commit error: {e}")))?;
+            if let Err(e) = conn.commit().await {
+                let _ = conn.rollback().await;
+                return Err(conn.fail("commit", e));
+            }
         }
         Ok(())
     }
@@ -190,7 +193,7 @@ impl OracleAdapter {
             .execute(sql, &oracle_params)
             .await
             .map_err(|e| conn.fail("execute", e))?;
-        self.autocommit(&conn).await?;
+        self.autocommit(&mut conn).await?;
         Ok(res.rows_affected)
     }
 
@@ -572,7 +575,7 @@ impl DatabaseAdapter for OracleAdapter {
                 .execute_plsql(&plsql, &binds)
                 .await
                 .map_err(|e| conn.fail("execute", e))?;
-            self.autocommit(&conn).await?;
+            self.autocommit(&mut conn).await?;
             drop(conn);
             if let Some(OracleValue::String(rowid)) = res.out_values.first() {
                 let sel = format!(
@@ -635,14 +638,16 @@ impl DatabaseAdapter for OracleAdapter {
         let dialect = SqlDialect::Oracle;
 
         for row in data {
-            // S7: all target columns AND-ed; a partial key is a plain insert.
+            // S7: all target columns AND-ed and non-null; a partial/null key is a plain insert.
             let key: Option<Vec<_>> = unique_cols
                 .iter()
                 .map(|k| {
-                    row.get(k.as_str()).map(|v| crate::core::filter::Condition {
-                        column: CompactString::new(k),
-                        operator: crate::core::filter::Operator::Eq,
-                        value: v.clone(),
+                    row.get(k.as_str()).filter(|v| !v.is_null()).map(|v| {
+                        crate::core::filter::Condition {
+                            column: CompactString::new(k),
+                            operator: crate::core::filter::Operator::Eq,
+                            value: v.clone(),
+                        }
                     })
                 })
                 .collect();
@@ -819,7 +824,7 @@ impl DatabaseAdapter for OracleAdapter {
                 && !upper.starts_with("ALTER")
                 && !upper.starts_with("BEGIN")
             {
-                self.autocommit(&conn).await?;
+                self.autocommit(&mut conn).await?;
             }
             Ok(Vec::new())
         }

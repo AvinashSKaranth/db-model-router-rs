@@ -111,12 +111,27 @@ fn default_port() -> u16 {
 }
 
 /// Encryption configuration inside schema options.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncryptionOptions {
     pub key: String,
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<IndexMap<String, String>>,
+}
+
+impl std::fmt::Debug for EncryptionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_keys = self.keys.as_ref().map(|m| {
+            m.keys()
+                .map(|k| (k.as_str(), "[REDACTED]"))
+                .collect::<IndexMap<_, _>>()
+        });
+        f.debug_struct("EncryptionOptions")
+            .field("key", &"[REDACTED]")
+            .field("version", &self.version)
+            .field("keys", &redacted_keys)
+            .finish()
+    }
 }
 
 /// Normalized model metadata for code and runtime generation.

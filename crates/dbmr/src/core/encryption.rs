@@ -1,6 +1,6 @@
 use crate::core::error::{AppError, Result};
 use crate::core::types::{DbValue, RowMap};
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -127,15 +127,27 @@ pub fn is_encrypted(val: &str) -> bool {
 ///
 /// # Errors
 /// Returns [`AppError::Encryption`] if cipher fails.
-pub fn encrypt(plaintext: &str, key: &[u8; 32], version: u32) -> Result<String> {
+/// Encrypts `plaintext` with AES-256-GCM binding the envelope version and `context`
+/// (typically `"{table}.{column}"`) as authenticated associated data (AAD).
+///
+/// # Errors
+/// Returns [`AppError::Encryption`] on cipher failure.
+pub fn encrypt(plaintext: &str, key: &[u8; 32], version: u32, context: &str) -> Result<String> {
     let mut iv = [0u8; IV_LENGTH];
     rand::thread_rng().fill_bytes(&mut iv);
 
     let cipher = Aes256Gcm::new(key.into());
     let nonce = Nonce::from_slice(&iv);
+    let aad = format!("{ENVELOPE_PREFIX}v{version}:{context}");
 
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
         .map_err(|e| AppError::Encryption(format!("GCM encryption error: {e:?}")))?;
 
     let mut payload = Vec::with_capacity(IV_LENGTH + ciphertext.len());
@@ -146,11 +158,12 @@ pub fn encrypt(plaintext: &str, key: &[u8; 32], version: u32) -> Result<String> 
     Ok(format!("{ENVELOPE_PREFIX}v{version}:{b64}"))
 }
 
-/// Decrypts envelope `enc:vN:<base64>` back to plaintext.
+/// Decrypts envelope `enc:vN:<base64>` back to plaintext, verifying the envelope version
+/// and `context` (typically `"{table}.{column}"`) as authenticated associated data (AAD).
 ///
 /// # Errors
-/// Returns [`AppError::Encryption`] if authentication tag mismatches or key is missing.
-pub fn decrypt(envelope: &str, keyring: &HashMap<u32, [u8; 32]>) -> Result<String> {
+/// Returns [`AppError::Encryption`] if authentication tag mismatches, context differs, or key is missing.
+pub fn decrypt(envelope: &str, keyring: &HashMap<u32, [u8; 32]>, context: &str) -> Result<String> {
     let Some(caps) = ENVELOPE_RE.captures(envelope) else {
         return Err(AppError::Encryption("Invalid envelope format".to_string()));
     };
@@ -178,10 +191,19 @@ pub fn decrypt(envelope: &str, keyring: &HashMap<u32, [u8; 32]>) -> Result<Strin
 
     let cipher = Aes256Gcm::new(key.into());
     let nonce = Nonce::from_slice(iv);
+    let aad = format!("{ENVELOPE_PREFIX}v{version}:{context}");
 
-    let plaintext_bytes = cipher.decrypt(nonce, ciphertext).map_err(|_| {
-        AppError::Encryption("GCM authentication tag mismatch (tampering detected)".to_string())
-    })?;
+    let plaintext_bytes = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            AppError::Encryption("GCM authentication tag mismatch (tampering detected)".to_string())
+        })?;
 
     String::from_utf8(plaintext_bytes)
         .map_err(|e| AppError::Encryption(format!("Decrypted bytes not valid UTF-8: {e}")))
@@ -224,11 +246,13 @@ impl EncryptionMeta {
     ///
     /// # Errors
     /// [`AppError::Encryption`] on cipher failure.
-    pub fn encrypt_row(&self, cfg: &EncryptionConfig, row: &mut RowMap) -> Result<()> {
+    pub fn encrypt_row(&self, cfg: &EncryptionConfig, row: &mut RowMap, table: &str) -> Result<()> {
+        let tbl = table.trim().to_lowercase();
         for (col, ty) in &self.columns {
             if let Some(v) = row.get_mut(col.as_str()) {
                 if let Some(plain) = serialize_value(v, ty) {
-                    *v = DbValue::Text(encrypt(&plain, &cfg.active_key, cfg.active_version)?);
+                    let ctx = format!("{tbl}.{}", col.trim().to_lowercase());
+                    *v = DbValue::Text(encrypt(&plain, &cfg.active_key, cfg.active_version, &ctx)?);
                 }
             }
         }
@@ -239,11 +263,22 @@ impl EncryptionMeta {
             let Some(mut obj) = json_object(slot) else {
                 continue;
             };
-            let Some(leaf) = json_path_mut(&mut obj, path) else {
-                continue;
-            };
-            if let Some(plain) = serialize_value(&DbValue::from(leaf.clone()), ty) {
-                *leaf = Value::String(encrypt(&plain, &cfg.active_key, cfg.active_version)?);
+            let ctx = format!(
+                "{tbl}.{}.{}",
+                parent.trim().to_lowercase(),
+                path.iter()
+                    .map(|p| p.trim().to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            );
+            let changed = crate::core::json::visit_json_path_mut_ci(&mut obj, path, &mut |leaf| {
+                if let Some(plain) = serialize_value(&DbValue::from(leaf.clone()), ty) {
+                    *leaf =
+                        Value::String(encrypt(&plain, &cfg.active_key, cfg.active_version, &ctx)?);
+                }
+                Ok::<_, AppError>(())
+            })?;
+            if changed {
                 *slot = DbValue::Json(obj);
             }
         }
@@ -253,13 +288,15 @@ impl EncryptionMeta {
     /// Decrypt configured fields in place; legacy plaintext passes through.
     ///
     /// # Errors
-    /// [`AppError::Encryption`] on tampering or a missing key version.
-    pub fn decrypt_row(&self, cfg: &EncryptionConfig, row: &mut RowMap) -> Result<()> {
+    /// [`AppError::Encryption`] on tampering, context mismatch, or a missing key version.
+    pub fn decrypt_row(&self, cfg: &EncryptionConfig, row: &mut RowMap, table: &str) -> Result<()> {
+        let tbl = table.trim().to_lowercase();
         for (col, ty) in &self.columns {
             if let Some(v) = row.get_mut(col.as_str()) {
                 if let DbValue::Text(s) = v {
                     if is_encrypted(s) {
-                        *v = deserialize_value(decrypt(s, &cfg.keyring)?, ty);
+                        let ctx = format!("{tbl}.{}", col.trim().to_lowercase());
+                        *v = deserialize_value(decrypt(s, &cfg.keyring, &ctx)?, ty);
                     }
                 }
             }
@@ -271,13 +308,25 @@ impl EncryptionMeta {
             let Some(mut obj) = json_object(slot) else {
                 continue;
             };
-            let Some(Value::String(s)) = json_path_mut(&mut obj, path).map(|l| l.clone()) else {
-                continue;
-            };
-            if is_encrypted(&s) {
-                if let Some(leaf) = json_path_mut(&mut obj, path) {
-                    *leaf = deserialize_value(decrypt(&s, &cfg.keyring)?, ty).to_json();
+            let ctx = format!(
+                "{tbl}.{}.{}",
+                parent.trim().to_lowercase(),
+                path.iter()
+                    .map(|p| p.trim().to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            );
+            let mut decrypted_any = false;
+            crate::core::json::visit_json_path_mut_ci(&mut obj, path, &mut |leaf| {
+                if let Value::String(s) = leaf {
+                    if is_encrypted(s) {
+                        *leaf = deserialize_value(decrypt(s, &cfg.keyring, &ctx)?, ty).to_json();
+                        decrypted_any = true;
+                    }
                 }
+                Ok::<_, AppError>(())
+            })?;
+            if decrypted_any {
                 *slot = DbValue::Json(obj);
             }
         }
@@ -295,10 +344,6 @@ fn json_object(v: &DbValue) -> Option<Value> {
         },
         _ => None,
     }
-}
-
-fn json_path_mut<'a>(v: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
-    crate::core::json::json_path_mut_ci(v, path)
 }
 
 /// Node `serializeValue`: typed value to the plaintext that gets encrypted.
@@ -352,11 +397,13 @@ mod tests {
         keyring.insert(1, key);
 
         let secret = "top-secret-password-123!";
-        let env = encrypt(secret, &key, 1).unwrap();
+        let env = encrypt(secret, &key, 1, "users.password").unwrap();
         assert!(is_encrypted(&env));
 
-        let decrypted = decrypt(&env, &keyring).unwrap();
+        let decrypted = decrypt(&env, &keyring, "users.password").unwrap();
         assert_eq!(decrypted, secret);
+        assert!(decrypt(&env, &keyring, "users.ssn").is_err());
+        assert!(decrypt(&env, &keyring, "other.password").is_err());
     }
 
     #[test]
@@ -365,14 +412,14 @@ mod tests {
         let mut keyring = HashMap::new();
         keyring.insert(1, key);
 
-        let env = encrypt("sensitive", &key, 1).unwrap();
+        let env = encrypt("sensitive", &key, 1, "users.secret").unwrap();
         // Tamper with the base64 payload
         let mut bytes = env.into_bytes();
         let len = bytes.len();
         bytes[len - 2] = b'X';
         let tampered = String::from_utf8(bytes).unwrap();
 
-        let err = decrypt(&tampered, &keyring);
+        let err = decrypt(&tampered, &keyring, "users.secret");
         assert!(err.is_err());
     }
 
@@ -391,13 +438,13 @@ mod tests {
                 .unwrap();
         let original = serde_json::json!({"ssn":"123","age":42,"ok":"1","profile":{"dob":"2000-01-01 00:00:00","x":1}});
         let mut row = json_to_row(&original);
-        meta.encrypt_row(&cfg, &mut row).unwrap();
+        meta.encrypt_row(&cfg, &mut row, "users").unwrap();
         let stored = row_to_json(&row);
         assert!(is_encrypted(stored["ssn"].as_str().unwrap()));
         assert!(is_encrypted(stored["age"].as_str().unwrap()));
         assert!(is_encrypted(stored["profile"]["dob"].as_str().unwrap()));
         assert_eq!(stored["profile"]["x"], 1);
-        meta.decrypt_row(&cfg, &mut row).unwrap();
+        meta.decrypt_row(&cfg, &mut row, "users").unwrap();
         let back = row_to_json(&row);
         assert_eq!(back["ssn"], "123");
         assert_eq!(back["age"], 42);
@@ -414,10 +461,10 @@ mod tests {
             EncryptionConfig::new("raw:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 1, None)
                 .unwrap();
         let mut row = json_to_row(&serde_json::json!({"profile": {"DOB": "2000-01-01"}}));
-        meta.encrypt_row(&cfg, &mut row).unwrap();
+        meta.encrypt_row(&cfg, &mut row, "users").unwrap();
         let stored = row_to_json(&row);
         assert!(is_encrypted(stored["profile"]["DOB"].as_str().unwrap()));
-        meta.decrypt_row(&cfg, &mut row).unwrap();
+        meta.decrypt_row(&cfg, &mut row, "users").unwrap();
         let back = row_to_json(&row);
         assert_eq!(back["profile"]["DOB"], "2000-01-01");
     }

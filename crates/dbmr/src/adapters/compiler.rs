@@ -577,7 +577,9 @@ pub fn sort_order(a: &DbValue, b: &DbValue) -> std::cmp::Ordering {
 
 /// Key-value upsert (Redis, DynamoDB): when `row` supplies every column of a unique key and
 /// a stored row matches all of them, return the stored row overlaid with `row` (so its key
-/// is kept); otherwise `row` unchanged, which the caller inserts.
+/// Returns `(merged_row, true)` when an existing row matched a non-null target key
+/// (keeping the stored `id` and matched key columns so payloads cannot re-key a row),
+/// or `(row, false)` when no existing row matched (caller should insert-only).
 ///
 /// # Errors
 /// Database errors from the lookup.
@@ -587,7 +589,7 @@ pub async fn merge_existing(
     table: &str,
     row: &crate::core::types::RowMap,
     unique: &[Vec<String>],
-) -> crate::core::error::Result<crate::core::types::RowMap> {
+) -> crate::core::error::Result<(crate::core::types::RowMap, bool)> {
     for key in unique {
         let mut cols = key.iter();
         let Some(first) = cols.next() else { continue };
@@ -610,12 +612,18 @@ pub async fn merge_existing(
         };
         if let Some(mut existing) = db.get(table, &filter, &[], None, opts).await?.data.pop() {
             for (k, v) in row {
+                // Never overwrite the stored primary key or matched conflict-target columns.
+                if k.as_str().eq_ignore_ascii_case("id")
+                    || key.iter().any(|u| u.eq_ignore_ascii_case(k.as_str()))
+                {
+                    continue;
+                }
                 existing.insert(k.clone(), v.clone());
             }
-            return Ok(existing);
+            return Ok((existing, true));
         }
     }
-    Ok(row.clone())
+    Ok((row.clone(), false))
 }
 
 #[cfg(test)]

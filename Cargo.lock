@@ -879,7 +879,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dbmr"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "dbmr-bench"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
@@ -4499,7 +4499,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.7"
+version = "0.1.0"
 dependencies = [
  "clap",
  "serde_json",

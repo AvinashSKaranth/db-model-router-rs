@@ -212,6 +212,9 @@ fn validate_tables(
                     message: format!("timestamps must be an object in table \"{table_name}\""),
                 }),
                 Some(obj) => {
+                    let columns = table_obj
+                        .get("columns")
+                        .and_then(serde_json::Value::as_object);
                     for (key, val) in obj {
                         let known = matches!(key.as_str(), "created_at" | "modified_at");
                         if !known || !(val.is_string() || val.is_null()) {
@@ -221,6 +224,35 @@ fn validate_tables(
                                     "timestamps accepts \"created_at\" and \"modified_at\" (column names) in table \"{table_name}\""
                                 ),
                             });
+                            continue;
+                        }
+                        if let Some(col_name) = val.as_str() {
+                            if col_name.contains('.') {
+                                errors.push(ValidationError {
+                                    path: format!("{path}.{key}"),
+                                    message: format!(
+                                        "timestamps.{key} \"{col_name}\" cannot be a dotted path in table \"{table_name}\""
+                                    ),
+                                });
+                            } else if let Some(cols) = columns {
+                                match cols.get(col_name).and_then(serde_json::Value::as_str) {
+                                    None => errors.push(ValidationError {
+                                        path: format!("{path}.{key}"),
+                                        message: format!(
+                                            "timestamps.{key} \"{col_name}\" is not declared in columns of table \"{table_name}\""
+                                        ),
+                                    }),
+                                    Some(rule) if rule.split('|').any(|p| p == "encrypted") => {
+                                        errors.push(ValidationError {
+                                            path: format!("{path}.{key}"),
+                                            message: format!(
+                                                "timestamps.{key} \"{col_name}\" cannot be an encrypted column in table \"{table_name}\""
+                                            ),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                 }

@@ -446,11 +446,43 @@ impl DatabaseAdapter for RedisAdapter {
         data: &[RowMap],
         unique: &[Vec<String>],
     ) -> Result<WriteSummary> {
-        let mut rows = Vec::with_capacity(data.len());
-        for row in data {
-            rows.push(crate::adapters::compiler::merge_existing(self, table, row, unique).await?);
+        // Reject duplicate non-null unique keys within the same batch before writing.
+        for key_cols in unique {
+            let mut seen = std::collections::HashSet::new();
+            for row in data {
+                let vals: Option<Vec<String>> = key_cols
+                    .iter()
+                    .map(|k| row.get(k.as_str()).filter(|v| !v.is_null()))
+                    .map(|v| v.map(|x| x.to_json().to_string()))
+                    .collect();
+                if let Some(tuple) = vals {
+                    if !seen.insert(tuple) {
+                        return Err(AppError::Conflict(format!(
+                            "Duplicate value for unique key ({})",
+                            key_cols.join(", ")
+                        )));
+                    }
+                }
+            }
         }
-        self.write_rows(table, &rows, false).await
+        let mut last_id = None;
+        let mut last_record = None;
+        for row in data {
+            let (merged, matched) =
+                crate::adapters::compiler::merge_existing(self, table, row, unique).await?;
+            let summary = self
+                .write_rows(table, std::slice::from_ref(&merged), !matched)
+                .await?;
+            last_id = summary.id;
+            last_record = summary.record;
+        }
+        let count = data.len() as u64;
+        Ok(WriteSummary {
+            rows: count,
+            message: format_bulk_saved_message(table, count),
+            id: if count == 1 { last_id } else { None },
+            record: if count == 1 { last_record } else { None },
+        })
     }
 
     async fn remove_rows(

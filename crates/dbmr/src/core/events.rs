@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 /// Receives one event per successful write: `operation` is `insert`, `update`, `upsert`
-/// or `delete`; `data` is the plaintext record (or rows / delete criteria).
+/// or `delete`; `data` is the concealed/redacted record(s) (or deleted key objects `{"<pk>": id}`
+/// on delete, emitted only when at least one row was deleted).
 ///
 /// Emission is fire-and-forget: the model spawns `emit` on the Tokio runtime and never
 /// waits for or fails on it. Inside a transaction events are buffered and emitted only

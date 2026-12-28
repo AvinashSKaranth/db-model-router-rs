@@ -719,6 +719,18 @@ async fn patch_writes_only_supplied_columns_and_returns_none_if_the_row_is_gone(
 #[tokio::test]
 async fn remove_runs_after_delete_and_guards_mass_delete() {
     let fake = Fake::default();
+    fake.set_rows(vec![
+        row([
+            ("id", 1i64.into()),
+            ("qty", 3i64.into()),
+            ("name", "alpha".into()),
+        ]),
+        row([
+            ("id", 2i64.into()),
+            ("qty", 3i64.into()),
+            ("name", "beta".into()),
+        ]),
+    ]);
     let log: Log = Arc::default();
     let sink = Arc::new(Sink::default());
     let m = Model::builder(fake.db(), "t")
@@ -731,7 +743,10 @@ async fn remove_runs_after_delete_and_guards_mass_delete() {
     let filter = FilterExpr::eq("qty", 3i64).and("name", Operator::Like, "%a%");
     let summary = m.remove_where(&filter, &ctx()).await.unwrap();
     assert_eq!(summary.rows, 2);
-    assert_eq!(fake.last_filter(), filter);
+    assert_eq!(
+        fake.last_filter(),
+        filter.and("id", Operator::In, DbValue::Json(json!([1, 2])),)
+    );
     assert_eq!(*log.lock().unwrap(), ["after_delete"]);
     settle().await;
     assert_eq!(sink.ops(), ["delete"]);
@@ -933,7 +948,7 @@ async fn read_filters_coerce_text_to_declared_numeric_types() {
 #[tokio::test]
 async fn decode_surfaces_decryption_failures() {
     let fake = Fake::default();
-    let foreign = encrypt("x", &[1u8; 32], 9).unwrap();
+    let foreign = encrypt("x", &[1u8; 32], 9, "t.s").unwrap();
     fake.set_rows(vec![row([("id", 1i64.into()), ("s", foreign.into())])]);
     let m = Model::builder(fake.db(), "t")
         .columns([("id", "integer"), ("s", "encrypted|string")])

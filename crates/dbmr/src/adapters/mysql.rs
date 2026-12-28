@@ -177,26 +177,23 @@ impl MySqlAdapter {
             .collect())
     }
 
-    /// Insert (or `ON DUPLICATE KEY UPDATE`) each row; the caller provides atomicity.
-    async fn write_rows(&self, table: &str, data: &[RowMap], upsert: bool) -> Result<WriteSummary> {
+    /// Insert each row; the caller provides atomicity.
+    async fn write_rows(&self, table: &str, data: &[RowMap]) -> Result<WriteSummary> {
         let mut last_id = None;
         for row in data {
             let row = self.for_write(table, row).await?;
             let cols: Vec<String> = row.keys().map(|k| D.quote_identifier(k)).collect();
-            let mut sql = format!(
+            let sql = format!(
                 "INSERT INTO {} ({}) VALUES ({})",
                 D.quote_identifier(table),
                 cols.join(", "),
                 vec!["?"; row.len()].join(", ")
             );
-            if upsert {
-                let set: Vec<String> = cols.iter().map(|q| format!("{q} = VALUES({q})")).collect();
-                sql.push_str(" ON DUPLICATE KEY UPDATE ");
-                sql.push_str(&set.join(", "));
-            }
             let values: Vec<DbValue> = row.values().cloned().collect();
-            let what = if upsert { "upsert" } else { "insert" };
-            let id = self.execute(&sql, &values, what).await?.last_insert_id();
+            let id = self
+                .execute(&sql, &values, "insert")
+                .await?
+                .last_insert_id();
             if id > 0 {
                 last_id = Some(DbValue::Int(i128::from(id)));
             }
@@ -210,13 +207,97 @@ impl MySqlAdapter {
         })
     }
 
+    /// Upsert each row strictly on `unique.first()`: lookup by the non-null target columns,
+    /// update only non-key columns when matched, and plain-INSERT otherwise so collisions on
+    /// non-target unique keys or primary keys raise a duplicate-key error instead of overwriting.
+    async fn upsert_with_target(
+        &self,
+        table: &str,
+        data: &[RowMap],
+        unique: &[Vec<String>],
+    ) -> Result<WriteSummary> {
+        let Some(target) = unique.first().filter(|u| !u.is_empty()) else {
+            return self.write_rows(table, data).await;
+        };
+        let mut last_id = None;
+        for row in data {
+            let key: Option<Vec<_>> = target
+                .iter()
+                .map(|k| {
+                    row.get(k.as_str()).filter(|v| !v.is_null()).map(|v| {
+                        crate::core::filter::Condition {
+                            column: CompactString::new(k),
+                            operator: crate::core::filter::Operator::Eq,
+                            value: v.clone(),
+                        }
+                    })
+                })
+                .collect();
+            let Some(conds) = key else {
+                let s = self.write_rows(table, std::slice::from_ref(row)).await?;
+                last_id = s.id;
+                continue;
+            };
+            let filter_expr = FilterExpr {
+                groups: vec![conds],
+            };
+            let existing = self.count(table, &filter_expr, None).await?;
+            if existing > 0 {
+                let row = self.for_write(table, row).await?;
+                let non_key: Vec<(&CompactString, &DbValue)> = row
+                    .iter()
+                    .filter(|(k, _)| !target.iter().any(|u| u.eq_ignore_ascii_case(k.as_str())))
+                    .collect();
+                if !non_key.is_empty() {
+                    let set_parts: Vec<String> = non_key
+                        .iter()
+                        .map(|(k, _)| format!("{} = ?", D.quote_identifier(k.as_str())))
+                        .collect();
+                    let mut params: Vec<DbValue> =
+                        non_key.iter().map(|(_, v)| (*v).clone()).collect();
+                    let where_comp = compile_where(D, &filter_expr, None, params.len());
+                    params.extend(where_comp.params);
+                    let sql = format!(
+                        "UPDATE {} SET {}{}",
+                        D.quote_identifier(table),
+                        set_parts.join(", "),
+                        where_comp.clause
+                    );
+                    self.execute(&sql, &params, "upsert").await?;
+                }
+            } else {
+                let s = self.write_rows(table, std::slice::from_ref(row)).await?;
+                last_id = s.id;
+            }
+        }
+        let count = data.len() as u64;
+        Ok(WriteSummary {
+            rows: count,
+            message: format_bulk_saved_message(table, count),
+            id: if count == 1 { last_id } else { None },
+            record: None,
+        })
+    }
+
     /// Multi-row writes on a pool run inside an internal transaction (all or nothing).
-    async fn bulk(&self, table: &str, data: &[RowMap], upsert: bool) -> Result<WriteSummary> {
+    async fn bulk(
+        &self,
+        table: &str,
+        data: &[RowMap],
+        unique: Option<&[Vec<String>]>,
+    ) -> Result<WriteSummary> {
         if data.len() < 2 || matches!(self.conn, Conn::Tx(_)) {
-            return self.write_rows(table, data, upsert).await;
+            return match unique {
+                Some(u) => self.upsert_with_target(table, data, u).await,
+                None => self.write_rows(table, data).await,
+            };
         }
         let tx = self.begin().await?;
-        match tx.write_rows(table, data, upsert).await {
+        let res = match unique {
+            Some(u) => tx.upsert_with_target(table, data, u).await,
+            None => tx.write_rows(table, data).await,
+        };
+        match res {
             Ok(s) => {
                 tx.commit().await?;
                 Ok(s)
@@ -383,16 +464,16 @@ impl DatabaseAdapter for MySqlAdapter {
         data: &[RowMap],
         _unique: &[Vec<String>],
     ) -> Result<WriteSummary> {
-        self.bulk(table, data, false).await
+        self.bulk(table, data, None).await
     }
 
     async fn upsert_rows(
         &self,
         table: &str,
         data: &[RowMap],
-        _unique: &[Vec<String>],
+        unique: &[Vec<String>],
     ) -> Result<WriteSummary> {
-        self.bulk(table, data, true).await
+        self.bulk(table, data, Some(unique)).await
     }
 
     async fn remove_rows(

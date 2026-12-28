@@ -655,11 +655,24 @@ impl DatabaseAdapter for DynamoDbAdapter {
         data: &[RowMap],
         unique: &[Vec<String>],
     ) -> Result<WriteSummary> {
-        let mut rows = Vec::with_capacity(data.len());
+        let mut last_id = None;
+        let mut last_record = None;
         for row in data {
-            rows.push(crate::adapters::compiler::merge_existing(self, table, row, unique).await?);
+            let (merged, matched) =
+                crate::adapters::compiler::merge_existing(self, table, row, unique).await?;
+            let summary = self
+                .write_rows(table, std::slice::from_ref(&merged), !matched)
+                .await?;
+            last_id = summary.id;
+            last_record = summary.record;
         }
-        self.write_rows(table, &rows, false).await
+        let count = data.len() as u64;
+        Ok(WriteSummary {
+            rows: count,
+            message: format_bulk_saved_message(table, count),
+            id: if count == 1 { last_id } else { None },
+            record: if count == 1 { last_record } else { None },
+        })
     }
 
     async fn remove_rows(

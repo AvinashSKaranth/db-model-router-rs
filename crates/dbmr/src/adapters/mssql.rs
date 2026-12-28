@@ -544,14 +544,16 @@ impl DatabaseAdapter for MssqlAdapter {
             .collect();
 
         for row in data {
-            // S7: all target columns AND-ed; a partial key is a plain insert.
+            // S7: all target columns AND-ed and non-null; a partial/null key is a plain insert.
             let key: Option<Vec<_>> = unique_cols
                 .iter()
                 .map(|k| {
-                    row.get(k.as_str()).map(|v| crate::core::filter::Condition {
-                        column: CompactString::new(k),
-                        operator: crate::core::filter::Operator::Eq,
-                        value: v.clone(),
+                    row.get(k.as_str()).filter(|v| !v.is_null()).map(|v| {
+                        crate::core::filter::Condition {
+                            column: CompactString::new(k),
+                            operator: crate::core::filter::Operator::Eq,
+                            value: v.clone(),
+                        }
                     })
                 })
                 .collect();

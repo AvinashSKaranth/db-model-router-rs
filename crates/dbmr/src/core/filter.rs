@@ -295,6 +295,13 @@ pub fn data_to_filter(data: &Value, primary_key: &str) -> Result<FilterExpr> {
                 .filter_map(Value::as_object)
                 .map(object_to_filter)
                 .collect();
+            if groups.len() > MAX_FILTER_GROUPS
+                || groups.iter().map(Vec::len).sum::<usize>() > MAX_FILTER_CONDITIONS
+            {
+                return Err(AppError::UnprocessableEntity(
+                    "Filter exceeds maximum allowed complexity.".to_string(),
+                ));
+            }
             return Ok(FilterExpr { groups });
         }
 
@@ -317,6 +324,13 @@ pub fn data_to_filter(data: &Value, primary_key: &str) -> Result<FilterExpr> {
 
         if let Some(filter_field) = map.get("filter").and_then(Value::as_array) {
             let mut filter_expr = parse_raw_filter_array(filter_field)?;
+            if filter_expr.groups.len() > MAX_FILTER_GROUPS
+                || filter_expr.groups.iter().map(Vec::len).sum::<usize>() > MAX_FILTER_CONDITIONS
+            {
+                return Err(AppError::UnprocessableEntity(
+                    "Filter exceeds maximum allowed complexity.".to_string(),
+                ));
+            }
             let mut rest = map.clone();
             rest.remove("filter");
 
@@ -439,7 +453,12 @@ fn parse_raw_filter_array(arr: &[Value]) -> Result<FilterExpr> {
     Ok(FilterExpr { groups })
 }
 
-/// Normalizes sort string or array into a list of SortKey structs.
+/// Upper bounds protecting SQL compilation and Mongo regex evaluation from DoS payloads.
+pub const MAX_FILTER_GROUPS: usize = 32;
+pub const MAX_FILTER_CONDITIONS: usize = 64;
+pub const MAX_SORT_KEYS: usize = 10;
+
+/// Normalizes sort string or array into a deduplicated, bounded list of SortKey structs.
 #[must_use]
 pub fn normalize_sort(sort_val: &Value) -> Vec<SortKey> {
     let mut keys = Vec::new();
@@ -461,29 +480,31 @@ pub fn normalize_sort(sort_val: &Value) -> Vec<SortKey> {
         _ => Vec::new(),
     };
 
+    let mut seen = std::collections::HashSet::new();
     for token in tokens {
-        if let Some(stripped) = token.strip_prefix('-') {
-            keys.push(SortKey {
-                column: CompactString::new(stripped.trim()),
-                direction: SortDirection::Desc,
-            });
-        } else if let Some(stripped) = token.strip_prefix('+') {
-            keys.push(SortKey {
-                column: CompactString::new(stripped.trim()),
-                direction: SortDirection::Asc,
-            });
-        } else {
-            keys.push(SortKey {
-                column: CompactString::new(token.trim()),
-                direction: SortDirection::Asc,
-            });
+        if keys.len() >= MAX_SORT_KEYS {
+            break;
         }
+        let (col, direction) = if let Some(stripped) = token.strip_prefix('-') {
+            (stripped.trim(), SortDirection::Desc)
+        } else if let Some(stripped) = token.strip_prefix('+') {
+            (stripped.trim(), SortDirection::Asc)
+        } else {
+            (token.trim(), SortDirection::Asc)
+        };
+        if col.is_empty() || !seen.insert(col.to_lowercase()) {
+            continue;
+        }
+        keys.push(SortKey {
+            column: CompactString::new(col),
+            direction,
+        });
     }
 
     keys
 }
 
-/// Fans out free-text search across configured search columns.
+/// Fans out free-text search across configured search columns (bounded by [`MAX_FILTER_GROUPS`]).
 #[must_use]
 pub fn apply_search(
     filter: FilterExpr,
@@ -499,6 +520,7 @@ pub fn apply_search(
 
     let search_conditions: Vec<Condition> = search_columns
         .iter()
+        .take(MAX_FILTER_GROUPS)
         .map(|col| Condition {
             column: CompactString::new(col),
             operator: Operator::Like,
@@ -515,6 +537,9 @@ pub fn apply_search(
     let mut merged = Vec::new();
     for base_group in base_groups {
         for search_cond in &search_conditions {
+            if merged.len() >= MAX_FILTER_GROUPS {
+                return FilterExpr { groups: merged };
+            }
             let mut new_group = base_group.clone();
             new_group.push(search_cond.clone());
             merged.push(new_group);

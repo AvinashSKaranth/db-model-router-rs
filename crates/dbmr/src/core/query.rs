@@ -20,6 +20,7 @@ use serde_json::Value;
 /// Default and maximum page size for `list`.
 pub const DEFAULT_PAGE_SIZE: u64 = 30;
 pub const MAX_PAGE_SIZE: u64 = 200;
+pub const MAX_PAGE: u64 = 10_000;
 pub const MAX_INCLUDES: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -215,7 +216,8 @@ impl Query {
                 q.sort = normalize_sort(&v);
             }
             if let Some(v) = map.remove("page") {
-                q.page = Some(parse_int(&v).filter(|p| *p >= 0).map_or(0, |p| p as u64));
+                let p = parse_int(&v).filter(|p| *p >= 0).map_or(0, |p| p as u64);
+                q.page = Some(p.min(MAX_PAGE));
             }
             let size = map.remove("size");
             let limit = map.remove("limit");
@@ -257,7 +259,7 @@ impl Query {
             .or(self.limit)
             .unwrap_or(DEFAULT_PAGE_SIZE)
             .clamp(1, MAX_PAGE_SIZE);
-        (self.page.unwrap_or(0), size)
+        (self.page.unwrap_or(0).min(MAX_PAGE), size)
     }
 }
 

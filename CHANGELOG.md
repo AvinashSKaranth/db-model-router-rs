@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
+### Breaking Changes
+
+- **AES-256-GCM associated data (AAD):** `encryption::encrypt` and `encryption::decrypt` now
+  require a `context: &str` parameter (typically `"{table}.{column}"`) and bind
+  `enc:v{version}:{context}` as GCM AAD. `EncryptionMeta::encrypt_row` and
+  `EncryptionMeta::decrypt_row` now take `table: &str`. Ciphertexts created by earlier versions
+  without AAD will fail decryption; see [`docs/encryption-rotation.md`](docs/encryption-rotation.md)
+  for key rotation and migration instructions.
+- **Delete events:** `EventSink` no longer emits raw filter criteria or zero-match delete events.
+  Deletes now emit `[{"<pk>": id}]` only when at least one row was deleted.
+- **Strict upsert targets:** MySQL/MariaDB `upsert_rows` now honors `unique.first()` explicitly
+  (plain `INSERT` when no target is supplied or unmatched) instead of using unqualified
+  `ON DUPLICATE KEY UPDATE`.
+
+### Security
+
+- Fixed cross-row overwrites on DynamoDB and Redis upserts by preserving stored primary keys and
+  matched target columns in `compiler::merge_existing` and using `insert_only = true` for
+  unmatched rows.
+- Rejected duplicate non-null unique keys within the same batch on Redis `upsert_rows`.
+- Rejected `DbValue::Null` components in upsert conflict targets on MongoDB, MSSQL, and Oracle
+  so partial/NULL keys take the plain insert path instead of matching `IS NULL` / `$eq: null`.
+- Fixed duplicate case-variant dotted JSON keys across stripping, concealment, event redaction,
+  encryption, and decryption (`visit_json_path_mut_ci` / `remove_json_path_ci`).
+- `Model::is_hidden_column` now hides dotted children of a hidden parent as well as parents of
+  dotted hidden entries; `check_client_columns` uses `is_hidden_column`.
+- HTTP `strip_hidden_normalized` now parses stringified JSON objects (`Value::String`) and removes
+  matching dotted hidden paths before storage.
+- `Model::prepare` now runs `check_targets` before `check_unique` on bulk updates, skips uniqueness
+  probing on nonexistent PKs when scoped, and validates every declared unique key on `Upsert` via
+  `check_unique_upsert`.
+- Added resource bounds: `MAX_FILTER_GROUPS` (32), `MAX_FILTER_CONDITIONS` (64), `MAX_SORT_KEYS`
+  (10, deduplicated), `MAX_PAGE` (10,000), MongoDB LIKE length (256) and wildcard (8) limits,
+  default `distinct_values` scan cap (10,000), and applied `dynamic_discover_limit` to targeted
+  dynamic discovery queries.
+- Redacted `key` and `keys` values in `schema::EncryptionOptions` `Debug` output.
+- Schema validator now rejects `timestamps` naming dotted, undeclared, or encrypted columns.
+- `ModelBuilder::build()` now rejects undeclared `unique` key columns.
+- `Rule::Decimal` now rejects sign-only `+` and `-` strings.
+- CSV export now trims leading whitespace/control characters before neutralizing formula prefixes.
+- `OracleAdapter::autocommit` now attempts rollback and calls `conn.fail("commit", e)` on commit
+  failure so stale transactions cannot be reused from the pool.
+
+### Fixed
+
+- Guarded bulk write events now re-fetch persisted rows when an `EventSink` is configured so
+  server-generated primary keys and incremented versions are emitted accurately.
+
 ## [0.0.7] - 2026-12-21
 
 ### Added
