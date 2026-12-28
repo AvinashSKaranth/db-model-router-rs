@@ -43,41 +43,64 @@ fn json_safe_parse_depth(val: &Value, depth: usize) -> Value {
     }
 }
 
-/// Walk `path` inside a JSON object matching keys in a trimmed, ASCII-case-insensitive way.
-pub(crate) fn json_path_mut_ci<'a>(v: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
-    let mut cur = v;
-    for seg in path {
-        let want = seg.trim();
-        let obj = cur.as_object_mut()?;
-        let key = obj
-            .keys()
-            .find(|k| k.trim().eq_ignore_ascii_case(want))
-            .cloned()?;
-        cur = obj.get_mut(&key)?;
+/// Walk `path` inside a JSON object matching keys in a trimmed, ASCII-case-insensitive way,
+/// invoking `f` on every matching leaf (so duplicate case-variant keys are all visited).
+pub(crate) fn visit_json_path_mut_ci<E>(
+    v: &mut Value,
+    path: &[String],
+    f: &mut impl FnMut(&mut Value) -> Result<(), E>,
+) -> Result<bool, E> {
+    let Some((seg, rest)) = path.split_first() else {
+        f(v)?;
+        return Ok(true);
+    };
+    let want = seg.trim();
+    let Some(obj) = v.as_object_mut() else {
+        return Ok(false);
+    };
+    let keys: Vec<String> = obj
+        .keys()
+        .filter(|k| k.trim().eq_ignore_ascii_case(want))
+        .cloned()
+        .collect();
+    let mut visited = false;
+    for key in keys {
+        if let Some(child) = obj.get_mut(&key) {
+            if visit_json_path_mut_ci(child, rest, f)? {
+                visited = true;
+            }
+        }
     }
-    Some(cur)
+    Ok(visited)
 }
 
-/// Remove a dotted path (trimmed, ASCII-case-insensitive) from inside a JSON object.
+/// Remove every dotted path match (trimmed, ASCII-case-insensitive) from inside a JSON object.
 pub(crate) fn remove_json_path_ci(json: &mut Value, dirs: &[&str], leaf: &str) {
-    let key_of = |o: &serde_json::Map<String, Value>, want: &str| {
-        let want = want.trim();
-        o.keys()
-            .find(|k| k.trim().eq_ignore_ascii_case(want))
-            .cloned()
+    let Some(obj) = json.as_object_mut() else {
+        return;
     };
-    let mut cur = Some(json);
-    for dir in dirs {
-        cur = cur.and_then(|v| {
-            let o = v.as_object_mut()?;
-            let k = key_of(o, dir)?;
-            o.get_mut(&k)
-        });
-    }
-    if let Some(o) = cur.and_then(Value::as_object_mut) {
-        if let Some(k) = key_of(o, leaf) {
-            o.shift_remove(&k);
+    if let Some((dir, rest)) = dirs.split_first() {
+        let want = dir.trim();
+        let keys: Vec<String> = obj
+            .keys()
+            .filter(|k| k.trim().eq_ignore_ascii_case(want))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(child) = obj.get_mut(&key) {
+                remove_json_path_ci(child, rest, leaf);
+            }
         }
+        return;
+    }
+    let want = leaf.trim();
+    let keys: Vec<String> = obj
+        .keys()
+        .filter(|k| k.trim().eq_ignore_ascii_case(want))
+        .cloned()
+        .collect();
+    for key in keys {
+        obj.shift_remove(&key);
     }
 }
 

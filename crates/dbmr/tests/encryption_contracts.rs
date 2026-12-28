@@ -67,7 +67,7 @@ fn raw(b: u8) -> String {
 
 #[test]
 fn rotated_config_decrypts_old_versions_and_encrypts_with_active() {
-    let old = encrypt("legacy", &[1u8; 32], 1).unwrap();
+    let old = encrypt("legacy", &[1u8; 32], 1, "users.secret").unwrap();
     let history = HashMap::from([
         ("1".to_string(), raw(1)),
         ("0".to_string(), "ignored".to_string()),
@@ -78,11 +78,17 @@ fn rotated_config_decrypts_old_versions_and_encrypts_with_active() {
     let cfg = EncryptionConfig::new(&raw(2), 2, Some(&history)).unwrap();
     assert_eq!(cfg.keyring.len(), 2);
     assert_eq!(cfg.keyring[&2], [2u8; 32]);
-    assert_eq!(decrypt(&old, &cfg.keyring).unwrap(), "legacy");
+    assert_eq!(
+        decrypt(&old, &cfg.keyring, "users.secret").unwrap(),
+        "legacy"
+    );
 
-    let fresh = encrypt("now", &cfg.active_key, cfg.active_version).unwrap();
+    let fresh = encrypt("now", &cfg.active_key, cfg.active_version, "users.secret").unwrap();
     assert!(fresh.starts_with("enc:v2:"));
-    assert_eq!(decrypt(&fresh, &cfg.keyring).unwrap(), "now");
+    assert_eq!(
+        decrypt(&fresh, &cfg.keyring, "users.secret").unwrap(),
+        "now"
+    );
 
     // A bad key reference in history fails the whole config.
     let bad = HashMap::from([(
@@ -95,7 +101,12 @@ fn rotated_config_decrypts_old_versions_and_encrypts_with_active() {
 #[test]
 fn decrypt_reports_each_envelope_failure() {
     let ring = keyring(sha("k"));
-    let msg = |env: &str| decrypt(env, &ring).unwrap_err().message().to_string();
+    let msg = |env: &str| {
+        decrypt(env, &ring, "t.c")
+            .unwrap_err()
+            .message()
+            .to_string()
+    };
 
     assert_eq!(msg("plain"), "Invalid envelope format");
     assert_eq!(
@@ -106,7 +117,7 @@ fn decrypt_reports_each_envelope_failure() {
     assert!(msg("enc:v1:abcde").starts_with("Base64 decode failed: "));
     assert_eq!(msg("enc:v1:AAAA"), "Corrupted ciphertext envelope");
 
-    let other = encrypt("x", &sha("other"), 1).unwrap();
+    let other = encrypt("x", &sha("other"), 1, "t.c").unwrap();
     assert_eq!(
         msg(&other),
         "GCM authentication tag mismatch (tampering detected)"
@@ -115,7 +126,13 @@ fn decrypt_reports_each_envelope_failure() {
     // Authentic ciphertext whose plaintext is not UTF-8.
     let iv = [0u8; 12];
     let ct = Aes256Gcm::new(&sha("k").into())
-        .encrypt(Nonce::from_slice(&iv), [0xffu8, 0xfe].as_slice())
+        .encrypt(
+            Nonce::from_slice(&iv),
+            aes_gcm::aead::Payload {
+                msg: [0xffu8, 0xfe].as_slice(),
+                aad: b"enc:v1:t.c",
+            },
+        )
         .unwrap();
     let env = format!("enc:v1:{}", BASE64.encode([iv.as_slice(), &ct].concat()));
     assert!(is_encrypted(&env));
@@ -124,7 +141,7 @@ fn decrypt_reports_each_envelope_failure() {
 
 #[test]
 fn serialize_value_skips_null_encrypts_envelopes_and_normalises_booleans() {
-    let env = encrypt("x", &sha("k"), 1).unwrap();
+    let env = encrypt("x", &sha("k"), 1, "t.c").unwrap();
     assert_eq!(serialize_value(&DbValue::Null, "string"), None);
     // Write input is plaintext even when it looks like an envelope.
     assert_eq!(
@@ -238,7 +255,7 @@ fn encrypt_row_handles_text_json_and_skips_missing_or_non_object_parents() {
         ("score", DbValue::Float(2.5)),
         ("profile", r#"{"dob":"2000-01-01","x":1}"#.into()),
     ]);
-    m.encrypt_row(&cfg, &mut r).unwrap();
+    m.encrypt_row(&cfg, &mut r, "users").unwrap();
     assert_eq!(r["ssn"], DbValue::Null);
     assert!(is_encrypted(r["score"].as_str().unwrap()));
     let DbValue::Json(p) = &r["profile"] else {
@@ -251,12 +268,12 @@ fn encrypt_row_handles_text_json_and_skips_missing_or_non_object_parents() {
     // comes back unchanged, so a forged envelope can never be stored as it is.
     let forged = "enc:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let mut f = row([("ssn", forged.into())]);
-    m.encrypt_row(&cfg, &mut f).unwrap();
+    m.encrypt_row(&cfg, &mut f, "users").unwrap();
     assert_ne!(f["ssn"].as_str().unwrap(), forged);
-    m.decrypt_row(&cfg, &mut f).unwrap();
+    m.decrypt_row(&cfg, &mut f, "users").unwrap();
     assert_eq!(f["ssn"].as_str().unwrap(), forged);
 
-    m.decrypt_row(&cfg, &mut r).unwrap();
+    m.decrypt_row(&cfg, &mut r, "users").unwrap();
     assert_eq!(r["score"], DbValue::Float(2.5));
     assert_eq!(
         r["profile"],
@@ -277,8 +294,8 @@ fn encrypt_row_handles_text_json_and_skips_missing_or_non_object_parents() {
             r.insert("profile".into(), p);
         }
         let before = r.clone();
-        m.encrypt_row(&cfg, &mut r).unwrap();
-        m.decrypt_row(&cfg, &mut r).unwrap();
+        m.encrypt_row(&cfg, &mut r, "users").unwrap();
+        m.decrypt_row(&cfg, &mut r, "users").unwrap();
         assert_eq!(r, before, "{profile:?}");
     }
 }
@@ -297,15 +314,15 @@ fn decrypt_row_passes_legacy_plaintext_and_fails_on_unknown_key_version() {
         ),
     ]);
     let before = r.clone();
-    m.decrypt_row(&cfg, &mut r).unwrap();
+    m.decrypt_row(&cfg, &mut r, "users").unwrap();
     assert_eq!(r, before);
 
-    let foreign = encrypt("x", &sha("k"), 9).unwrap();
+    let foreign = encrypt("x", &sha("k"), 9, "users.ssn").unwrap();
     let mut r = row([("ssn", DbValue::Text(foreign.clone()))]);
-    let err = m.decrypt_row(&cfg, &mut r).unwrap_err();
+    let err = m.decrypt_row(&cfg, &mut r, "users").unwrap_err();
     assert_eq!(err.message(), "No key found for envelope version v9");
 
     let mut r = row([("profile", DbValue::Json(json!({ "dob": foreign })))]);
-    let err = m.decrypt_row(&cfg, &mut r).unwrap_err();
+    let err = m.decrypt_row(&cfg, &mut r, "users").unwrap_err();
     assert_eq!(err.message(), "No key found for envelope version v9");
 }

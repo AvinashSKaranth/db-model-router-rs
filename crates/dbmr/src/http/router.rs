@@ -786,15 +786,33 @@ fn strip_hidden_normalized(v: &mut Value, hidden: &[String]) {
                 let Some((leaf, dirs)) = rest.split_last() else {
                     continue;
                 };
-                let Some(parent_key) = o
+                let parent_keys: Vec<String> = o
                     .keys()
-                    .find(|k| k.trim().eq_ignore_ascii_case(parent))
+                    .filter(|k| k.trim().eq_ignore_ascii_case(parent))
                     .cloned()
-                else {
-                    continue;
-                };
-                if let Some(val) = o.get_mut(&parent_key) {
-                    crate::core::json::remove_json_path_ci(val, dirs, leaf);
+                    .collect();
+                for parent_key in parent_keys {
+                    if let Some(val) = o.get_mut(&parent_key) {
+                        match val {
+                            Value::String(s) => {
+                                if let Ok(mut parsed) = serde_json::from_str::<Value>(s) {
+                                    if parsed.is_object() {
+                                        crate::core::json::remove_json_path_ci(
+                                            &mut parsed,
+                                            dirs,
+                                            leaf,
+                                        );
+                                        if let Ok(serialized) = serde_json::to_string(&parsed) {
+                                            *s = serialized;
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                crate::core::json::remove_json_path_ci(other, dirs, leaf);
+                            }
+                        }
+                    }
                 }
             }
             if let Some(d) = o.get_mut("data").filter(|d| d.is_array()) {
@@ -812,15 +830,10 @@ fn check_client_columns<'a>(
     cols: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), Response> {
     let model = &st.model;
-    let hidden: Vec<String> = model
-        .hidden_columns()
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .collect();
     if cols.into_iter().any(|col| {
         col.contains('\0')
             || (col != model.pk() && !model.structure().contains_key(col))
-            || hidden.contains(&col.trim().to_lowercase())
+            || model.is_hidden_column(col)
     }) {
         return Err(invalid_filter());
     }
@@ -1087,6 +1100,10 @@ async fn filters_inner(st: &ModelRouterState, req: &Req) -> Result<Response, Res
 
     // Dynamic database query fallback (when scoped, hooked, path-filtered, or cache missed)
     if let Some(col) = target_col {
+        let _permit =
+            st.dynamic_discover_limit.acquire().await.map_err(|_| {
+                error_response(&AppError::Internal("Discovery limiter closed".into()))
+            })?;
         let col_type = column_type(model, &col);
 
         // Probe cardinality with limit CARDINALITY_PROBE_LIMIT

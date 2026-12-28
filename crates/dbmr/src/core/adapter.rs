@@ -103,8 +103,12 @@ pub trait DatabaseAdapter: Send + Sync + 'static {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         let batch_size: u64 = 100;
+        let max_scan_rows: u64 = 10_000;
         let mut offset: u64 = 0;
         loop {
+            if offset >= max_scan_rows {
+                break;
+            }
             let res = self
                 .get(
                     table,

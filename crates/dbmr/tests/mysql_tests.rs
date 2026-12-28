@@ -375,8 +375,9 @@ async fn cov_mysql_binds_options_and_errors() {
     assert_eq!(r.data[0].get("code"), Some(&DbValue::Text("a".into())));
 
     // Upsert: a single new row reports its id; an existing key updates in place.
+    let target = [vec!["code".to_string()]];
     let s = a
-        .upsert_rows("cov_mysql_ops", &[mk("c", true, 3.0)], &[])
+        .upsert_rows("cov_mysql_ops", &[mk("c", true, 3.0)], &target)
         .await
         .unwrap();
     assert!(matches!(s.id, Some(DbValue::Int(i)) if i > 0));
@@ -384,7 +385,7 @@ async fn cov_mysql_binds_options_and_errors() {
         .upsert_rows(
             "cov_mysql_ops",
             &[mk("a", false, 9.0), mk("b", true, 8.0)],
-            &[],
+            &target,
         )
         .await
         .unwrap();
@@ -422,7 +423,7 @@ async fn cov_mysql_binds_options_and_errors() {
         .insert_rows(missing, std::slice::from_ref(&row), &[])
         .await)
     .starts_with("MySQL insert error"));
-    assert!(err(a.upsert_rows(missing, &[row], &[]).await).starts_with("MySQL upsert error"));
+    assert!(err(a.upsert_rows(missing, &[row], &[]).await).starts_with("MySQL insert error"));
     assert!(err(a.remove_rows(missing, &f, None).await).starts_with("MySQL remove error"));
     assert!(err(a.query("SELEC nonsense", &[]).await).starts_with("MySQL raw query error"));
     assert_eq!(a.escape_id("a`b"), "`a``b`");

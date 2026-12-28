@@ -3,12 +3,18 @@
 use serde_json::Value;
 use std::fmt::Write;
 
+fn is_formula_leading(s: &str) -> bool {
+    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    trimmed.starts_with(['=', '+', '-', '@']) || s.starts_with(['\t', '\r', '\n'])
+}
+
 /// JS `String(v)` for scalars, `JSON.stringify` for objects; null → `""`. Text that a
-/// spreadsheet would run as a formula (`= + - @`, tab, CR, or LF first) gets a leading `'`.
+/// spreadsheet would run as a formula (`= + - @`, optionally after whitespace/control chars,
+/// or tab/CR/LF first) gets a leading `'`.
 fn csv_cell(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) if s.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) => {
+        Some(Value::String(s)) if is_formula_leading(s) => {
             format!("'{s}")
         }
         Some(Value::String(s)) => s.clone(),
@@ -17,7 +23,7 @@ fn csv_cell(v: Option<&Value>) -> String {
 }
 
 fn csv_quote(s: &str) -> String {
-    let safe = if s.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
+    let safe = if is_formula_leading(s) {
         format!("'{s}")
     } else {
         s.to_string()

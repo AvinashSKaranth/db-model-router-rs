@@ -372,6 +372,14 @@ impl ModelBuilder {
         // `profile.dob` hides a key inside the declared JSON column `profile`.
         let parent = |c: &String| c.split('.').next().unwrap_or(c).to_string();
         if let Some(c) = self
+            .unique
+            .iter()
+            .flatten()
+            .find(|c| c.trim().is_empty() || !known(c))
+        {
+            return Err(undeclared(&self.table, "unique", c));
+        }
+        if let Some(c) = self
             .options
             .hidden
             .iter()
@@ -667,11 +675,11 @@ impl Model {
                 let Some((leaf, dirs)) = path.split_last() else {
                     continue;
                 };
-                let slot = row
+                let slots = row
                     .iter_mut()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(parent))
+                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case(parent))
                     .map(|(_, v)| v);
-                if let Some(slot) = slot {
+                for slot in slots {
                     match slot {
                         DbValue::Json(json) => {
                             crate::core::json::remove_json_path_ci(json, dirs, leaf);
@@ -708,45 +716,49 @@ impl Model {
         row.retain(|k, _| !full_cols.contains(&k.trim().to_lowercase()));
         for (parent, key, _) in &self.inner.enc_meta.json_keys {
             let parent_lower = parent.trim().to_lowercase();
-            let slot = row
+            let slots = row
                 .iter_mut()
-                .find(|(k, _)| k.trim().eq_ignore_ascii_case(&parent_lower))
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case(&parent_lower))
                 .map(|(_, v)| v);
-            let Some(slot) = slot else { continue };
             let Some((leaf, dirs)) = key.split_last() else {
                 continue;
             };
             let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
-            match slot {
-                DbValue::Json(json) => {
-                    crate::core::json::remove_json_path_ci(json, &dir_refs, leaf);
-                }
-                DbValue::Text(s) => {
-                    if let Ok(mut json) = serde_json::from_str::<Value>(s) {
-                        if json.is_object() {
-                            crate::core::json::remove_json_path_ci(&mut json, &dir_refs, leaf);
-                            if let Ok(serialized) = serde_json::to_string(&json) {
-                                *s = serialized;
+            for slot in slots {
+                match slot {
+                    DbValue::Json(json) => {
+                        crate::core::json::remove_json_path_ci(json, &dir_refs, leaf);
+                    }
+                    DbValue::Text(s) => {
+                        if let Ok(mut json) = serde_json::from_str::<Value>(s) {
+                            if json.is_object() {
+                                crate::core::json::remove_json_path_ci(&mut json, &dir_refs, leaf);
+                                if let Ok(serialized) = serde_json::to_string(&json) {
+                                    *s = serialized;
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
 
     /// Whether `col` is hidden from clients (trimmed, case-insensitive).
-    /// Also returns `true` when `col` is the parent column of a dotted hidden entry (e.g. `profile.ssn`).
+    /// Also returns `true` when `col` is the parent column of a dotted hidden entry (e.g. `profile.ssn`)
+    /// or a dotted child of a hidden parent entry (e.g. `profile` hides `profile.ssn`).
     #[must_use]
     pub fn is_hidden_column(&self, col: &str) -> bool {
         let want = col.trim();
+        let want_parent = want.split('.').next().map(str::trim);
         self.inner.options.hidden.iter().any(|h| {
             let h = h.trim();
             h.eq_ignore_ascii_case(want)
                 || h.split('.')
                     .next()
                     .is_some_and(|p| p.trim().eq_ignore_ascii_case(want))
+                || want_parent.is_some_and(|p| p.eq_ignore_ascii_case(h))
         })
     }
 
@@ -778,7 +790,7 @@ impl Model {
     fn encrypt(&self, row: &mut RowMap) -> Result<()> {
         match &self.inner.encryption {
             Some(cfg) if !self.inner.enc_meta.is_empty() => {
-                self.inner.enc_meta.encrypt_row(cfg, row)
+                self.inner.enc_meta.encrypt_row(cfg, row, self.table_name())
             }
             _ => Ok(()),
         }
@@ -791,7 +803,9 @@ impl Model {
     fn decode(&self, row: &mut RowMap) -> Result<()> {
         if let Some(cfg) = &self.inner.encryption {
             if !self.inner.enc_meta.is_empty() {
-                self.inner.enc_meta.decrypt_row(cfg, row)?;
+                self.inner
+                    .enc_meta
+                    .decrypt_row(cfg, row, self.table_name())?;
             }
         }
         for col in &self.inner.rules {
@@ -980,10 +994,61 @@ impl Model {
         if op == BulkOp::Insert {
             self.check_unique(&prepared, bulk, false).await?;
         } else {
-            if op == BulkOp::Update {
-                self.check_unique(&prepared, bulk, true).await?;
-            }
             self.check_targets(&prepared, op, bulk, &scope).await?;
+            if op == BulkOp::Update {
+                if scope.is_empty() {
+                    self.check_unique(&prepared, bulk, true).await?;
+                } else {
+                    // Only validate uniqueness for rows that actually exist inside `scope`
+                    // so callers cannot probe another tenant's unique values via nonexistent PKs.
+                    let pk = self.pk();
+                    let pks: Vec<DbValue> = prepared
+                        .iter()
+                        .filter_map(|r| r.get(pk).filter(|v| !v.is_null()).cloned())
+                        .collect();
+                    let present: std::collections::HashSet<String> = if pks.is_empty() {
+                        std::collections::HashSet::new()
+                    } else {
+                        let f = scope.clone().and(
+                            pk,
+                            Operator::In,
+                            DbValue::Json(Value::Array(pks.iter().map(DbValue::to_json).collect())),
+                        );
+                        self.db
+                            .list(
+                                self.table_name(),
+                                &f,
+                                &[],
+                                self.safe_delete(),
+                                0,
+                                pks.len() as u64,
+                            )
+                            .await?
+                            .data
+                            .into_iter()
+                            .filter_map(|r| {
+                                r.get(pk).filter(|v| !v.is_null()).map(ToString::to_string)
+                            })
+                            .collect()
+                    };
+                    let existing_rows: Vec<RowMap> = prepared
+                        .iter()
+                        .filter(|r| {
+                            r.get(pk)
+                                .filter(|v| !v.is_null())
+                                .is_some_and(|v| present.contains(&v.to_string()))
+                        })
+                        .cloned()
+                        .collect();
+                    if !existing_rows.is_empty() {
+                        self.check_unique(&existing_rows, bulk, true).await?;
+                    }
+                }
+            } else {
+                // Upsert: validate every declared unique key except the row matched by
+                // the selected conflict target.
+                self.check_unique_upsert(&prepared, bulk).await?;
+            }
         }
         let mut plain = Vec::with_capacity(prepared.len());
         for row in &mut prepared {
@@ -1264,21 +1329,21 @@ impl Model {
         ))
     }
 
-    /// Per row: whether it was written (an update of a missing row is not).
+    /// Per row: the key filter of the stored row when written (None when an update missed).
     async fn guarded_batch(
         &self,
         rows: Vec<RowMap>,
         op: BulkOp,
         target: &[String],
         scope: &FilterExpr,
-    ) -> Result<Vec<bool>> {
+    ) -> Result<Vec<Option<FilterExpr>>> {
         let mut written = Vec::with_capacity(rows.len());
         for (i, row) in rows.into_iter().enumerate() {
             let key = self
                 .guarded_write(row, op, target, scope)
                 .await
                 .map_err(|e| prefix_error(&e, &format!("data.{i}: ")))?;
-            written.push(key.is_some());
+            written.push(key);
         }
         Ok(written)
     }
@@ -1295,7 +1360,7 @@ impl Model {
             self.redact_encrypted(r);
         }
         let scope = self.scope(ctx)?;
-        let summary = if self.guarded(op, &scope) {
+        let (summary, written_keys) = if self.guarded(op, &scope) {
             let target = self.write_key_columns(op, &rows);
             // Row-by-row writes share one transaction where the adapter has them.
             let tx = if self.tx.is_some() || rows.is_empty() {
@@ -1330,31 +1395,61 @@ impl Model {
             };
             // Events describe what was stored: rows that matched nothing are left out.
             let mut keep = written.iter();
-            plain.retain(|_| keep.next().copied().unwrap_or(false));
+            plain.retain(|_| keep.next().is_some_and(Option::is_some));
             let n = plain.len() as u64;
-            WriteSummary {
-                rows: n,
-                message: format!("{n} {} saved", self.table_name()),
-                id: None,
-                record: None,
-            }
+            let keys: Vec<FilterExpr> = written.into_iter().flatten().collect();
+            (
+                WriteSummary {
+                    rows: n,
+                    message: format!("{n} {} saved", self.table_name()),
+                    id: None,
+                    record: None,
+                },
+                Some(keys),
+            )
         } else if op == BulkOp::Insert {
-            self.db
+            let s = self
+                .db
                 .insert_rows(self.table_name(), &rows, &self.inner.unique)
-                .await?
+                .await?;
+            (s, None)
         } else {
-            self.db
+            let s = self
+                .db
                 .upsert_rows(self.table_name(), &rows, &self.conflict_target(&rows))
-                .await?
+                .await?;
+            (s, None)
         };
         // The rows are stored at this point, so the event goes out whatever `after_bulk`
         // answers. The hook runs outside the write's transaction (it may use the
         // database); its error reaches the caller but does not undo the write.
-        if !plain.is_empty() {
-            self.emit(
-                op_name(op),
-                Value::Array(plain.iter().map(row_to_json).collect()),
-            );
+        if self.inner.events.is_some() && summary.rows > 0 {
+            let mut event_rows = plain;
+            if let Some(keys) = written_keys {
+                let mut stored = Vec::with_capacity(keys.len());
+                let sd = self.safe_delete();
+                for k in keys {
+                    if k.is_empty() {
+                        continue;
+                    }
+                    let scoped = k.and_expr(&scope);
+                    if let Ok(Some(mut rec)) = self.get_one(&scoped, sd).await {
+                        let _ = self.decode(&mut rec);
+                        self.conceal(&mut rec);
+                        self.redact_encrypted(&mut rec);
+                        stored.push(rec);
+                    }
+                }
+                if !stored.is_empty() {
+                    event_rows = stored;
+                }
+            }
+            if !event_rows.is_empty() {
+                self.emit(
+                    op_name(op),
+                    Value::Array(event_rows.iter().map(row_to_json).collect()),
+                );
+            }
         }
         if let Some(h) = &self.inner.hooks.after_bulk {
             h(op, summary.clone(), self.hook_ctx(ctx)).await?;
@@ -1567,7 +1662,7 @@ impl Model {
         let hctx = self.hook_ctx(ctx);
         let original = guard.map(|_| criteria.clone());
         let criteria = hooks::run(self.inner.hooks.before_delete.as_ref(), criteria, &hctx).await?;
-        let (parsed, filter) = match (guard, original) {
+        let (_parsed, filter) = match (guard, original) {
             (Some(guard), Some(original)) if criteria == original => (criteria, guard.clone()),
             _ => {
                 let parsed = json_safe_parse(&criteria);
@@ -1588,6 +1683,7 @@ impl Model {
         }
         let resolved_ids = if self.inner.hooks.before_delete_ids.is_some()
             || self.inner.hooks.after_delete_ids.is_some()
+            || self.inner.events.is_some()
         {
             let pk = self.pk();
             let res = self
@@ -1636,11 +1732,10 @@ impl Model {
                     &hctx,
                 )
                 .await?;
-                self.emit("delete", parsed);
                 return Ok(summary);
             }
-            // Narrow the delete to the exact IDs approved by `before_delete_ids` so
-            // concurrently inserted/changed rows cannot slip through unchecked.
+            // Narrow the delete to the exact IDs approved by `before_delete_ids` / resolved for
+            // events so concurrently inserted/changed rows cannot slip through unchecked.
             let id_json = Value::Array(ids.iter().map(DbValue::to_json).collect());
             filter = filter.and(self.pk(), Operator::In, DbValue::Json(id_json));
         }
@@ -1651,10 +1746,30 @@ impl Model {
         if let Some(h) = &self.inner.hooks.after_delete {
             h(summary.clone(), hctx.clone()).await?;
         }
-        if let Some(ids) = resolved_ids {
-            let _ = hooks::run(self.inner.hooks.after_delete_ids.as_ref(), ids, &hctx).await?;
+        let emitted_ids = if let Some(ids) = resolved_ids {
+            let ids = hooks::run(self.inner.hooks.after_delete_ids.as_ref(), ids, &hctx).await?;
+            Some(ids)
+        } else {
+            None
+        };
+        if summary.rows > 0 {
+            if let Some(ids) = emitted_ids {
+                if !ids.is_empty() {
+                    let pk = self.pk();
+                    let payload: Vec<Value> = ids
+                        .into_iter()
+                        .map(|id| {
+                            let mut row = RowMap::new();
+                            row.insert(CompactString::new(pk), id);
+                            self.conceal(&mut row);
+                            self.redact_encrypted(&mut row);
+                            row_to_json(&row)
+                        })
+                        .collect();
+                    self.emit("delete", Value::Array(payload));
+                }
+            }
         }
-        self.emit("delete", parsed);
         Ok(summary)
     }
 
@@ -1838,6 +1953,102 @@ impl Model {
                     .find(|(_, k)| Some(k) == hit_key.as_ref())
                     .map_or(0, |(i, _)| *i);
                 if update && pk_of(hit).is_some() && pk_of(hit) == pk_of(&rows[i]) {
+                    continue;
+                }
+                return Err(dup(i));
+            }
+        }
+        Ok(())
+    }
+
+    /// For upsert: validate every declared unique key against existing rows, allowing a hit
+    /// only when it is the row matched by the payload row's selected conflict target.
+    async fn check_unique_upsert(&self, rows: &[RowMap], bulk: bool) -> Result<()> {
+        if self.inner.unique.is_empty() && !rows.iter().any(|r| r.contains_key(self.pk())) {
+            return Ok(());
+        }
+        let target_cols = self.conflict_target(rows);
+        let key_tuple = |r: &RowMap, cols: &[String]| -> Option<String> {
+            cols.iter()
+                .map(|c| {
+                    r.get(c.as_str())
+                        .filter(|v| !v.is_null())
+                        .map(ToString::to_string)
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|v| v.join(&char::from(0x1f).to_string()))
+        };
+        let target_of = |r: &RowMap| -> Option<String> {
+            let pk = self.pk();
+            if let Some(id) = r.get(pk).filter(|v| !v.is_null()) {
+                return Some(format!("pk\u{1f}{id}"));
+            }
+            target_cols
+                .first()
+                .and_then(|cols| key_tuple(r, cols).map(|t| format!("u\u{1f}{t}")))
+        };
+        for key in &self.inner.unique {
+            let dup = |i: usize| {
+                let at = if bulk {
+                    format!("data.{i}: ")
+                } else {
+                    String::new()
+                };
+                AppError::Conflict(format!(
+                    "{at}Duplicate value for unique key ({}).",
+                    key.join(", ")
+                ))
+            };
+            let mut keys: Vec<(usize, String)> = Vec::new();
+            let mut filter = FilterExpr::default();
+            for (i, r) in rows.iter().enumerate() {
+                let Some(k) = key_tuple(r, key) else { continue };
+                if keys.iter().any(|(_, seen)| *seen == k) {
+                    return Err(dup(i));
+                }
+                filter.groups.push(
+                    key.iter()
+                        .map(|c| {
+                            crate::core::filter::condition(c, Operator::Eq, r[c.as_str()].clone())
+                        })
+                        .collect(),
+                );
+                keys.push((i, k));
+            }
+            if keys.is_empty() {
+                continue;
+            }
+            let found = self
+                .db
+                .list(
+                    self.table_name(),
+                    &filter,
+                    &[],
+                    self.safe_delete(),
+                    0,
+                    keys.len() as u64,
+                )
+                .await?;
+            for hit in &found.data {
+                let hit_key = key_tuple(hit, key);
+                let i = keys
+                    .iter()
+                    .find(|(_, k)| Some(k) == hit_key.as_ref())
+                    .map_or(0, |(i, _)| *i);
+                let same_target = match target_of(&rows[i]) {
+                    Some(t) if t.starts_with("pk\u{1f}") => {
+                        let pk = self.pk();
+                        hit.get(pk)
+                            .filter(|v| !v.is_null())
+                            .is_some_and(|v| format!("pk\u{1f}{v}") == t)
+                    }
+                    Some(t) => target_cols
+                        .first()
+                        .and_then(|cols| key_tuple(hit, cols))
+                        .is_some_and(|ht| format!("u\u{1f}{ht}") == t),
+                    None => false,
+                };
+                if same_target {
                     continue;
                 }
                 return Err(dup(i));

@@ -115,18 +115,29 @@ fn list_bson(v: &DbValue) -> Vec<Bson> {
     }
 }
 
-fn like_regex(v: &DbValue) -> String {
+const MAX_LIKE_LEN: usize = 256;
+const MAX_LIKE_WILDCARDS: usize = 8;
+
+fn like_regex(v: &DbValue) -> Result<String> {
     let owned = match v {
         DbValue::Text(s) => s.clone(),
         DbValue::Null => String::new(),
         other => other.to_string(),
     };
-    let body: Vec<_> = owned
-        .trim_matches('%')
-        .split('%')
-        .map(regex::escape)
-        .collect();
-    body.join(".*")
+    let trimmed = owned.trim_matches('%');
+    if trimmed.len() > MAX_LIKE_LEN {
+        return Err(AppError::UnprocessableEntity(
+            "LIKE pattern exceeds maximum length.".into(),
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split('%').collect();
+    if parts.len().saturating_sub(1) > MAX_LIKE_WILDCARDS {
+        return Err(AppError::UnprocessableEntity(
+            "LIKE pattern contains too many wildcards.".into(),
+        ));
+    }
+    let body: Vec<String> = parts.into_iter().map(regex::escape).collect();
+    Ok(body.join(".*"))
 }
 
 /// Every comparison uses an explicit operator, so a JSON object value can never be read
@@ -147,9 +158,9 @@ fn build_condition_doc(cond: &Condition) -> Result<Document> {
         (Operator::Lt, _) => doc! { key: { "$lt": b() } },
         (Operator::Gte, _) => doc! { key: { "$gte": b() } },
         (Operator::Lte, _) => doc! { key: { "$lte": b() } },
-        (Operator::Like, v) => doc! { key: { "$regex": like_regex(v), "$options": "i" } },
+        (Operator::Like, v) => doc! { key: { "$regex": like_regex(v)?, "$options": "i" } },
         (Operator::NotLike, v) => {
-            doc! { key: { "$not": { "$regex": like_regex(v), "$options": "i" } } }
+            doc! { key: { "$not": { "$regex": like_regex(v)?, "$options": "i" } } }
         }
         (Operator::In, v) => doc! { key: { "$in": list_bson(v) } },
         (Operator::NotIn, v) => doc! { key: { "$nin": list_bson(v) } },
@@ -368,12 +379,13 @@ impl DatabaseAdapter for MongoAdapter {
         let mut total_rows = 0;
 
         for row in data {
-            // Conflict target must be fully present; otherwise plain insert (an empty
-            // filter would overwrite an arbitrary document).
-            let Some(target) = unique
-                .first()
-                .filter(|u| u.iter().all(|k| row.contains_key(k.as_str())))
-            else {
+            // Conflict target must be fully present and non-null; otherwise plain insert
+            // (a null or empty filter would overwrite an arbitrary/missing-key document).
+            let Some(target) = unique.first().filter(|u| {
+                !u.is_empty()
+                    && u.iter()
+                        .all(|k| row.get(k.as_str()).is_some_and(|v| !v.is_null()))
+            }) else {
                 self.insert_rows(table, std::slice::from_ref(row), unique)
                     .await?;
                 total_rows += 1;

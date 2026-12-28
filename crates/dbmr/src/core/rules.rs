@@ -25,7 +25,7 @@ static NUMERIC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[+-]?([0-9]*[.])?[0-9]+$").unwrap());
 #[allow(clippy::unwrap_used)]
 static DECIMAL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[-+]?([0-9]+)?(\.[0-9]+)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[-+]?(\d+(\.\d+)?|\.\d+)$").unwrap());
 #[allow(clippy::unwrap_used)]
 static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$").unwrap()
